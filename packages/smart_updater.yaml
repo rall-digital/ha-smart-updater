@@ -81,6 +81,21 @@ automation:
           cmd: backup_health
     mode: single
 
+
+  - id: smart_updater_updates
+    alias: Smart Updater - Marketplace updates
+    description: >-
+      Daily at 03:30; frontend updates install immediately, integrations install and restart inside updates_window.
+      The post-start check verifies the integrations and rolls them back if a config entry fails.
+    triggers:
+      - trigger: time
+        at: "03:30:00"
+    actions:
+      - action: shell_command.smart_updater
+        data:
+          cmd: updates
+    mode: single
+
   - id: smart_updater_network
     alias: Smart Updater - Network read
     description: Daily at 07:00; asks the AI for a plain-English read of the TP-Link Omada network.

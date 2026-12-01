@@ -39,7 +39,8 @@ town square where strangers report "this update broke my lights."
 
 **What happens all day.** Every minute, Subutai writes a heartbeat. Every 30 minutes it checks every integration and
 add-on, reads and acts on Home Assistant's repair issues (see below), and runs the silent device test. Every hour it
-asks Home Assistant whether a newer Core version exists.
+asks Home Assistant whether a newer Core version exists. Every day at 03:30 it installs the pending Marketplace
+updates (see below).
 
 **The update ritual, and where the AI fits.**
 
@@ -171,6 +172,9 @@ not diagnosed until they recover and break again.
 | `repairs_auto` | `true` | dismiss stale service repairs and handle dead Marketplace repositories |
 | `repairs_settle_min` | `15` | leave repairs younger than this alone (startup safety) |
 | `marketplace_remove` | `true` | uninstall an UNUSED dead Marketplace repo; `false` silences it instead |
+| `updates_auto` | `true` | install pending Marketplace updates |
+| `updates_window` | `[3, 6]` | integration updates may install and restart Home Assistant only in these hours |
+| `updates_skip` | `[]` | Marketplace repositories to leave alone, for example `["owner/repo"]` |
 | `down_hours` | `{}` | per-domain minimum time down before a failure alerts, on top of `stuck_min`, for example `{"smartthinq_sensors": 24}` |
 | `ignore` | `[]` | domains that must never alert, for example `["wyoming", "influxdb"]` |
 | `watch` | `[]` | domains always shown on the dashboard with their state, healthy or not, for example `["lutron_caseta", "hue"]` |
@@ -242,6 +246,9 @@ Only things that need a person, in plain text, at most once per 24 hours for the
 - `HA: removed dead repo <name>` — an unused Marketplace repository was uninstalled; the message has the backup path.
 - `HA: dead repo kept: <name>` — it is in use, so the code was kept and the warning silenced; reason and link included.
 - `HA: repo removed for security: <name>` — the catalog flagged it; Subutai did not remove or silence it.
+- `HA: Marketplace cards updated` — frontend Marketplace updates were installed.
+- `HA: Marketplace updates are healthy` — the integration batch passed the post-restart health check.
+- `HA: Marketplace integration update rolled back` — a new config-entry failure appeared; previous versions were restored.
 - `HA: repair needed` — a new `error`-severity repair issue appeared; the message names it.
 - `HA: <version> is being held` — the release has been held for `hold_notice_hours` (72 h by default); it is hidden from HA's Updates page until it clears.
 
@@ -266,6 +273,24 @@ Subutai reads Home Assistant's Repairs on every 30-minute sweep and acts on two 
 It never dismisses reauthentication, config or unknown repairs. `repairs_auto: false` turns the whole thing off;
 `marketplace_remove: false` keeps unused dead repositories and only silences them. `repairs --dry-run` logs the plan
 without changing anything.
+
+## Marketplace updates
+
+Every day at 03:30 Subutai installs the Marketplace updates that are waiting:
+
+- **Cards, themes and other frontend items** install immediately. No restart; the file is replaced and a browser
+  refresh picks it up. Each installed copy is backed up first.
+- **Integrations** install only inside `updates_window` (03:00–06:00 by default). Subutai backs each one up, installs
+  them together, and restarts Home Assistant once. Ten minutes after the restart the normal post-start check compares
+  the config entries with the snapshot taken just before the update: no new failures → the batch is confirmed; a new
+  failure → every integration in the batch is put back on its previous version (or its backup), Home Assistant
+  restarts again, and you get a time-sensitive message.
+
+`updates --dry-run` lists the plan without changing anything. `updates_skip` holds specific repositories, for example
+`["owner/repo"]`. The updater accepts the Marketplace's first-run warning once for its admin user, because an
+automation call has no user context. Updates that need a restart never run while a Core update or rollback is in
+flight. A frontend item that renders badly is not detected by the health check; its backup is kept for a manual
+restore.
 
 ## Dashboard
 
@@ -405,6 +430,8 @@ count. Run it for a month before trusting device-level alerts; the false-positiv
   repairs" and everything else keeps working; a repair is never dismissed or fixed automatically.
 - GitHub's search API is used without a token: 10 searches a minute. A busy sweep can approach that; when the
   limit is hit, the diagnosis falls back to the raw log lines and nothing else changes.
+- **Integration updates restart Home Assistant.** They run only inside `updates_window` (03:00–06:00 by default) and
+  are rolled back automatically only when a config entry fails; a broken card is not detected (the backup is kept).
 - **Marketplace cleanup is destructive but backed up.** An unused dead repository is copied to
   `/config/smart_updater/removed/` before it is uninstalled. `marketplace/repository/ignore` is permanent (there is no
   inverse websocket command); reversing it means editing `.storage/marketplace.common` with Home Assistant stopped.

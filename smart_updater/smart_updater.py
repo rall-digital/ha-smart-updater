@@ -5,6 +5,7 @@
   check      on HA start: diff failing integrations vs pre-update snapshot; new failure -> roll back + block + AI diagnosis
   sweep      every 30 min: a NEW integration failure that had been healthy -> one plain-text alert
   repairs    read HA repair issues; dismiss stale ones and handle dead Marketplace repos; dashboard picture
+  updates    install pending Marketplace updates; frontend now, integrations in updates_window with a restart + check
   heartbeat  every minute: liveness file; a gap over stall_min is reported once, with an incident snapshot
   backup_health  daily: newest Supervisor backup under 36h old and containing the HA config
   status     rewrite /config/www/smart_updater_status.json for the dashboard
@@ -31,6 +32,9 @@ DEFAULTS = {"ai_entity": "ai_task.openai_ai_task",            # any ai_task enti
             "repairs_auto": True,                              # sweep: dismiss stale repairs and handle dead Marketplace repositories
             "repairs_settle_min": 15,                          # sweep: never touch a repair younger than this (startup safety)
             "marketplace_remove": True,                        # sweep: uninstall an UNUSED dead Marketplace repo (backup first)
+            "updates_auto": True,                              # updates: install Marketplace updates (cards now, integrations in updates_window)
+            "updates_window": [3, 6],                          # updates: integrations may install and restart Core only in these hours
+            "updates_skip": [],                                # updates: Marketplace full names to leave alone, e.g. ["owner/repo"]
             "down_hours": {},                                  # sweep: per-domain minimum down time before alerting, e.g. {"smartthinq_sensors": 24}
             "ignore": [],                                      # domains that are known-broken and must never alert
             "watch": [],                                       # domains always shown on the dashboard, healthy or not
@@ -119,13 +123,29 @@ def load_config(path):
     if not isinstance(marketplace_remove, bool):
         problems.append(f"config.json: marketplace_remove must be true or false, got {marketplace_remove!r}; using {DEFAULTS['marketplace_remove']}")
         marketplace_remove = DEFAULTS["marketplace_remove"]
+    updates_auto = c["updates_auto"]
+    if not isinstance(updates_auto, bool):
+        problems.append(f"config.json: updates_auto must be true or false, got {updates_auto!r}; using {DEFAULTS['updates_auto']}")
+        updates_auto = DEFAULTS["updates_auto"]
+    try:
+        updates_window = tuple(int(h) for h in c["updates_window"])
+        assert len(updates_window) == 2 and 0 <= updates_window[0] < updates_window[1] <= 24
+    except (TypeError, ValueError, AssertionError):
+        problems.append(f"config.json: bad updates_window {c['updates_window']!r}; using {DEFAULTS['updates_window']}")
+        updates_window = tuple(DEFAULTS["updates_window"])
+    updates_skip = c["updates_skip"]
+    if not (isinstance(updates_skip, list) and all(isinstance(v, str) for v in updates_skip)):
+        problems.append(f"config.json: updates_skip must be a list of repository names, got {updates_skip!r}; ignored")
+        updates_skip = []
     return (c["ai_entity"], notify, c["core_update"], window, soak, stuck, stall, ha_url,
             tuple(blocked), tuple(ignored), tuple(watch), dict(jobs), dict(down_hours), www, hold_notice,
-            repairs_auto, repairs_settle, marketplace_remove, problems)
+            repairs_auto, repairs_settle, marketplace_remove, updates_auto, updates_window,
+            tuple(updates_skip), problems)
 
 (AI_ENTITY, NOTIFY, CORE_UPDATE, WINDOW, SOAK_HOURS, STUCK_MIN, STALL_MIN, HA_URL, BLOCKED_VERSIONS,
  IGNORE, WATCH, JOBS, DOWN_HOURS, WWW_DIR, HOLD_NOTICE_HOURS, REPAIRS_AUTO, REPAIRS_SETTLE_MIN,
- MARKETPLACE_REMOVE, CONFIG_PROBLEMS) = load_config(os.path.join(DIR, "config.json"))
+ MARKETPLACE_REMOVE, UPDATES_AUTO, UPDATES_WINDOW, UPDATES_SKIP, CONFIG_PROBLEMS) = load_config(
+    os.path.join(DIR, "config.json"))
 FAILING = ("setup_error", "setup_retry", "migration_error")
 STALE_MIN = 120          # a pre-update snapshot older than this means check() never ran for that install
 SETTLE_MIN = 15          # pre younger than this at check() time: the install hasn't been applied yet
@@ -336,6 +356,13 @@ def marketplace_action(info, removed, in_use, allow_remove=True):
         return "keep"
     return "uninstall" if allow_remove else "keep"
 
+def in_window(window, hour):
+    """True when hour is inside [start, end); a bad window is never open."""
+    try:
+        return int(window[0]) <= int(hour) < int(window[1])
+    except (TypeError, ValueError, IndexError):
+        return False
+
 def decide(ai, hour, soak_left=0):
     """install | wait | hold. Soak first; a high risk always holds, even for a release that fixes our old problem;
     otherwise install only inside the window. FIXED is informational and never jumps either rule."""
@@ -524,12 +551,15 @@ def selftest():
     assert marketplace_action({"installed": True}, {}, False, allow_remove=False) == "keep"
     assert marketplace_action({"installed": False}, {}, False) == "dismiss"
     assert marketplace_action({"installed": True}, {"removal_type": "blacklist", "reason": "x"}, False) == "security"
+    assert in_window((3, 6), 3) and in_window((3, 6), 5) and not in_window((3, 6), 6)
+    assert not in_window((0, 0), 0) and not in_window(None, 3)
     selftest_network()
     selftest_deep()
     selftest_config()
     selftest_flows()
     selftest_v2()
     selftest_repairs()
+    selftest_updates()
     print("selftest ok")
 
 def selftest_network():
@@ -603,11 +633,13 @@ def selftest_config():
         return load_config(p)
     *vals, probs = load_config(os.path.join(d, "missing.json"))
     assert vals == ["ai_task.openai_ai_task", None, "update.home_assistant_core_update", (3, 5), 168, 30, 15,
-                    "http://localhost:8123", (), (), (), {}, {}, "/config/www", 72, True, 15, True], vals
+                    "http://localhost:8123", (), (), (), {}, {}, "/config/www", 72, True, 15, True,
+                    True, (3, 6), ()], vals
     assert len(probs) == 1 and "notify" in probs[0]                                  # missing NOTIFY is loud
     *vals, probs = cfg('{"notify": "notify.mobile_app_x", "ai_entity": "ai_task.y", "window": [1, 2], "stuck_min": 5}')
     assert vals == ["ai_task.y", "notify/mobile_app_x", "update.home_assistant_core_update", (1, 2), 168, 5, 15,
-                    "http://localhost:8123", (), (), (), {}, {}, "/config/www", 72, True, 15, True] and probs == []
+                    "http://localhost:8123", (), (), (), {}, {}, "/config/www", 72, True, 15, True,
+                    True, (3, 6), ()] and probs == []
     assert cfg('{"notify": "notify.a", "down_hours": {"smartthinq_sensors": 24}}')[12] == {"smartthinq_sensors": 24}
     *vals, probs = cfg('{"notify": "notify.a", "down_hours": {"smartthinq_sensors": "y"}}')
     assert vals[12] == {} and any("down_hours" in p for p in probs)
@@ -623,6 +655,15 @@ def selftest_config():
     assert vals[16] == 15 and any("repairs_settle_min" in p for p in probs)
     *vals, probs = cfg('{"notify": "notify.a", "marketplace_remove": "no"}')
     assert vals[17] is True and any("marketplace_remove" in p for p in probs)
+    assert cfg('{"notify": "notify.a", "updates_auto": false}')[18] is False
+    assert cfg('{"notify": "notify.a", "updates_window": [2, 4]}')[19] == (2, 4)
+    assert cfg('{"notify": "notify.a", "updates_skip": ["a/b"]}')[20] == ("a/b",)
+    *vals, probs = cfg('{"notify": "notify.a", "updates_auto": "yes"}')
+    assert vals[18] is True and any("updates_auto" in p for p in probs)
+    *vals, probs = cfg('{"notify": "notify.a", "updates_window": [5, 3]}')
+    assert vals[19] == (3, 6) and any("updates_window" in p for p in probs)
+    *vals, probs = cfg('{"notify": "notify.a", "updates_skip": "a/b"}')
+    assert vals[20] == () and any("updates_skip" in p for p in probs)
     assert cfg('{"notify": "notify.a", "blocked_versions": ["2026.1.1"]}')[8] == ("2026.1.1",)
     *vals, probs = cfg('{"notify": "notify.a", "blocked_versions": "2026.1.1"}')
     assert vals[8] == () and any("blocked_versions" in p for p in probs)
@@ -1041,6 +1082,94 @@ def selftest_repairs():
         assert len(notes) == 1, notes
         handle_repairs(issues)
         assert len(notes) == 1, notes
+    finally:
+        g.update(saved)
+
+def selftest_updates():
+    """Marketplace update batching, restart, healthy verification and rollback against fakes."""
+    import tempfile
+    g = globals()
+    keys = ("STATE", "LOG", "service", "entries", "notify", "version", "write_status", "marketplace_update_entities",
+            "marketplace_repo_info", "repo_backup", "prune_backups", "ensure_marketplace_warning",
+            "UPDATES_AUTO", "UPDATES_WINDOW", "UPDATES_SKIP")
+    saved = {k: g[k] for k in keys}
+    d = tempfile.mkdtemp()
+    plugin_dir = os.path.join(d, "www", "community", "card")
+    int_dir = os.path.join(d, "custom_components", "alexa_media")
+    os.makedirs(plugin_dir)
+    os.makedirs(int_dir)
+    calls, notes = [], []
+    fake = {"entries": [], "ups": [], "infos": {}}
+
+    def fservice(ds, data, **kw):
+        calls.append((ds, dict(data or {})))
+
+    g.update(STATE=os.path.join(d, "state.json"), LOG=os.path.join(d, "log.txt"), service=fservice,
+             entries=lambda: list(fake["entries"]),
+             notify=lambda kind, title, message, key=None, urgent=False: notes.append((kind, key)),
+             version=lambda: "2026.11.2", write_status=lambda: None,
+             marketplace_update_entities=lambda: list(fake["ups"]),
+             marketplace_repo_info=lambda rid: fake["infos"].get(rid, {}),
+             repo_backup=lambda info: "/tmp/fake-backup", prune_backups=lambda *a, **k: None,
+             ensure_marketplace_warning=lambda dry_run=False: True,
+             UPDATES_AUTO=True, UPDATES_WINDOW=(0, 24), UPDATES_SKIP=())
+    try:
+        # frontend updates install without a restart
+        save({})
+        fake["entries"] = []
+        fake["ups"] = [{"entity_id": "update.card", "repository_id": "1",
+                        "installed_version": "v1", "latest_version": "v2"}]
+        fake["infos"] = {"1": {"full_name": "me/card", "category": "plugin",
+                               "local_path": plugin_dir, "installed": True}}
+        update_all()
+        assert ("update/install", {"entity_id": "update.card"}) in calls, calls
+        assert not any(c[0] == "homeassistant/restart" for c in calls), calls
+        assert load()["updates"]["cards"] == ["me/card"]
+        assert any(k == "updates:cards" for _, k in notes), notes
+        # integrations outside the window are deferred, not installed
+        calls.clear(); notes.clear(); save({})
+        fake["ups"] = [{"entity_id": "update.int", "repository_id": "2",
+                        "installed_version": "v1", "latest_version": "v2"}]
+        fake["infos"] = {"2": {"full_name": "me/int", "category": "integration",
+                               "local_path": int_dir, "installed": True}}
+        g["UPDATES_WINDOW"] = (0, 0)
+        update_all()
+        assert not any(c[0] == "update/install" for c in calls), calls
+        assert not any(c[0] == "homeassistant/restart" for c in calls), calls
+        # inside the window: install, save the batch, restart
+        calls.clear(); notes.clear(); save({})
+        g["UPDATES_WINDOW"] = (0, 24)
+        update_all()
+        assert ("update/install", {"entity_id": "update.int"}) in calls, calls
+        assert any(c[0] == "homeassistant/restart" for c in calls), calls
+        st = load()
+        assert st["update_batch"]["phase"] == "verifying"
+        assert st["update_batch"]["repos"][0]["installed_version"] == "v1"
+        assert any(k and k.startswith("updates:start") for _, k in notes), notes
+        # the post-restart check finds no new failure: batch cleared, healthy notice
+        calls.clear(); notes.clear()
+        check()
+        assert not any(c[0] == "update/install" for c in calls), calls
+        assert "update_batch" not in load()
+        assert any(k and k.startswith("updates:ok") for _, k in notes), notes
+        # a new failure after the restart rolls the batch back and restarts
+        calls.clear(); notes.clear()
+        save({"update_batch": {"at": "2026-12-01T03:30:00", "phase": "verifying", "failing": {}, "cards": [],
+                               "repos": [{"entity_id": "update.int", "repository_id": "2", "full_name": "me/int",
+                                          "installed_version": "v1", "latest_version": "v2",
+                                          "local_path": int_dir, "backup": "/tmp/fake-backup"}]}})
+        fake["entries"] = [{"entry_id": "e", "domain": "alexa_media", "state": "setup_retry"}]
+        check()
+        assert ("update/install", {"entity_id": "update.int", "version": "v1"}) in calls, calls
+        assert any(c[0] == "homeassistant/restart" for c in calls), calls
+        b = load()["update_batch"]
+        assert b["phase"] == "rolled_back" and b["new_failures"] == ["alexa_media"], b
+        assert any(k and k.startswith("updates:rollback") for _, k in notes), notes
+        # after the rollback restart the batch is cleared
+        calls.clear()
+        fake["entries"] = []
+        check()
+        assert "update_batch" not in load() and calls == [], (load().get("update_batch"), calls)
     finally:
         g.update(saved)
 
@@ -1620,6 +1749,50 @@ CONCERN: <integration domain, config key, entity id prefix, or YAML key> | <one 
 
 def check():
     s, v = load(), version()
+    batch = s.get("update_batch") or {}
+    if batch:
+        if batch.get("phase") == "verifying":
+            new = new_failures(batch.get("failing") or {}, failing(entries()))
+            if new:
+                domains = sorted(set(new.values()))
+                log(f"update batch: new failures {domains}; rolling back")
+                failed = rollback_updates(batch)
+                s = load()
+                b = s.get("update_batch") or batch
+                b.update(phase="rolled_back", new_failures=domains, rollback_failed=failed)
+                s["update_batch"] = b
+                s["updates"] = {**(s.get("updates") or {}),
+                                "last": {"at": b.get("at"), "result": "rolled back",
+                                         "repos": [r.get("full_name") for r in b.get("repos") or []],
+                                         "cards": b.get("cards") or [], "new_failures": domains,
+                                         "rollback_failed": failed}}
+                save(s)
+                total = len(b.get("repos") or [])
+                notify("updates", "HA: Marketplace integration update rolled back",
+                       f"New failures after the update: {', '.join(domains)}. "
+                       f"Rolled back {total - len(failed)} of {total}."
+                       + (f" Could not restore: {', '.join(failed)}." if failed else ""),
+                       key=f"updates:rollback:{b.get('at')}", urgent=True)
+                service("homeassistant/restart", {})
+                return
+            log("update batch: healthy after the restart")
+            s["updates"] = {**(s.get("updates") or {}),
+                            "last": {"at": batch.get("at"), "result": "healthy",
+                                     "repos": [r.get("full_name") for r in batch.get("repos") or []],
+                                     "cards": batch.get("cards") or []}}
+            s.pop("update_batch", None)
+            save(s)
+            notify("updates", "HA: Marketplace updates are healthy",
+                   f"Verified {len(batch.get('repos') or [])} integration update(s) after the restart.",
+                   key=f"updates:ok:{batch.get('at')}")
+            write_status()
+            return
+        if batch.get("phase") == "rolled_back":
+            s.pop("update_batch", None)
+            save(s)
+            log("update batch: rollback verified after the restart")
+            write_status()
+            return
     bad = s.get("bad_version")
     target = (s.get("pre") or {}).get("version") or s.get("last_good")
     if bad and v == bad:                          # the rollback never happened (failed, or HA restarted mid-diagnose)
@@ -2182,6 +2355,199 @@ def handle_repairs(raw, dry_run=False):
         log(f"repairs auto: {len(actions)} action(s) {'planned' if dry_run else 'taken'}")
     return actions
 
+# ---------- Marketplace updates: cards install now, integrations in the window with a restart and a health check ----------
+def marketplace_update_entities():
+    """Marketplace update entities with an update pending, id = repository id."""
+    try:
+        reg = json.load(open("/config/.storage/core.entity_registry"))["data"]["entities"]
+    except (OSError, ValueError, KeyError) as e:
+        log(f"updates: entity registry unavailable ({e!r})")
+        return []
+    meta = {e["entity_id"]: e for e in reg
+            if e.get("platform") == "marketplace" and str(e.get("entity_id") or "").startswith("update.")}
+    if not meta:
+        return []
+    try:
+        states = ha("/states")
+    except Exception as e:
+        log(f"updates: states unavailable ({e!r})")
+        return []
+    out = []
+    for st in states:
+        e = meta.get(st.get("entity_id"))
+        if not e or st.get("state") != "on":
+            continue
+        attrs = st.get("attributes") or {}
+        rid = str(e.get("unique_id") or "")
+        if rid:
+            out.append({"entity_id": st["entity_id"], "repository_id": rid,
+                        "installed_version": attrs.get("installed_version") or "",
+                        "latest_version": attrs.get("latest_version") or ""})
+    return out
+
+def ensure_marketplace_warning(dry_run=False):
+    """Automation calls have no user context, but the Marketplace only installs once SOME admin accepted its warning."""
+    try:
+        info = ws_cmd("marketplace/info") or {}
+    except Exception as e:
+        log(f"updates: Marketplace unavailable ({e!r})")
+        return False
+    if info.get("warning_accepted"):
+        return True
+    if dry_run:
+        log("DRYRUN updates: would accept the Marketplace first-run warning for this user")
+        return True
+    try:
+        ws_cmd("marketplace/warning/accept")
+        log("updates: accepted the Marketplace first-run warning for this admin user")
+        return True
+    except Exception as e:
+        log(f"updates: could not accept the Marketplace warning ({e!r})")
+        return False
+
+def update_install(entity_id, version=None):
+    data = {"entity_id": entity_id}
+    if version:
+        data["version"] = version
+    service("update/install", data)
+
+def restore_update_backup(local_path, backup):
+    if not any((local_path or "").startswith(root) for root in REPO_ROOTS):
+        raise RuntimeError(f"refusing to restore {local_path!r}: outside the allowed roots")
+    if not os.path.isdir(backup or ""):
+        raise RuntimeError(f"no backup at {backup!r}")
+    shutil.rmtree(local_path, ignore_errors=True)
+    shutil.copytree(backup, local_path)
+
+def rollback_updates(batch):
+    """Put every integration in the batch back on the version it had. Returns the names it could not restore."""
+    failed = []
+    for r in batch.get("repos") or []:
+        name = r.get("full_name") or r.get("entity_id")
+        ok = False
+        if r.get("installed_version"):
+            try:
+                update_install(r["entity_id"], r["installed_version"])
+                ok = True
+                log(f"updates rollback: reinstalled {name} {r['installed_version']}")
+            except Exception as e:
+                log(f"updates rollback: reinstall of {name} failed ({e!r}); trying the backup")
+        if not ok:
+            try:
+                restore_update_backup(r.get("local_path"), r.get("backup"))
+                ok = True
+                log(f"updates rollback: restored {name} from {r.get('backup')}")
+            except Exception as e:
+                log(f"updates rollback: backup restore of {name} failed ({e!r})")
+                failed.append(name)
+    return failed
+
+def update_all(dry_run=False):
+    """Install all pending Marketplace updates. Frontend items now; integrations only inside updates_window,
+    then restart and let check() verify/roll back. Never raises out of the command."""
+    try:
+        s = load()
+        if not UPDATES_AUTO:
+            return log("updates: disabled (updates_auto false)")
+        if s.get("pre") or s.get("bad_version") or s.get("update_batch"):
+            return log("updates: skipped; a Core update/rollback or an update batch is already in flight")
+        ups = marketplace_update_entities()
+        if not ups:
+            return log("updates: nothing waiting")
+        planned = []
+        for u in ups:
+            info = marketplace_repo_info(u["repository_id"])
+            if not info:
+                continue
+            name = info.get("full_name") or str(u["repository_id"])
+            if name in UPDATES_SKIP:
+                log(f"updates: skipping {name} (updates_skip)")
+                continue
+            path = info.get("local_path") or ""
+            if not path or not os.path.isdir(path):
+                log(f"updates: skipping {name} (no installed directory at {path!r})")
+                continue
+            u.update(category=info.get("category") or "", domain=info.get("domain") or "",
+                     full_name=name, local_path=path)
+            planned.append(u)
+        cards = [u for u in planned if u["category"] != "integration"]
+        ints = [u for u in planned if u["category"] == "integration"]
+        deferred = []
+        if ints and not in_window(UPDATES_WINDOW, datetime.datetime.now().hour):
+            deferred = [u["full_name"] for u in ints]
+            log(f"updates: {len(ints)} integration update(s) deferred to "
+                f"{UPDATES_WINDOW[0]:02d}:00-{UPDATES_WINDOW[1]:02d}:00")
+            ints = []
+        if not cards and not ints:
+            return log("updates: nothing to install now" + (f"; deferred: {', '.join(deferred)}" if deferred else ""))
+        if dry_run:
+            for u in cards:
+                log(f"DRYRUN updates: would install {u['full_name']} {u['installed_version']} -> {u['latest_version']} (frontend)")
+            for u in ints:
+                log(f"DRYRUN updates: would install {u['full_name']} {u['installed_version']} -> {u['latest_version']} (integration) and restart")
+            log(f"DRYRUN updates: {len(cards)} frontend, {len(ints)} integration, deferred={deferred}")
+            return
+        if not ensure_marketplace_warning():
+            return log("updates: skipped; the Marketplace warning is not accepted")
+        installed_cards, installed_ints, failed = [], [], []
+        for u in cards:
+            try:
+                backup = repo_backup({**u})
+                update_install(u["entity_id"])
+                prune_backups(30)
+                installed_cards.append(u["full_name"])
+                log(f"updates: installed {u['full_name']} {u['installed_version']} -> {u['latest_version']} "
+                    f"(frontend, backup {backup})")
+            except Exception as e:
+                failed.append(u["full_name"])
+                log(f"updates: {u['full_name']} failed ({e!r})")
+        pre_failing = None
+        for u in ints:
+            try:
+                backup = repo_backup({**u})
+                if pre_failing is None:
+                    pre_failing = failing(entries())          # snapshot before the first integration install
+                update_install(u["entity_id"])
+                prune_backups(30)
+                installed_ints.append({**u, "backup": backup})
+                log(f"updates: installed {u['full_name']} {u['installed_version']} -> {u['latest_version']} "
+                    f"(integration, backup {backup})")
+            except Exception as e:
+                failed.append(u["full_name"])
+                log(f"updates: {u['full_name']} failed ({e!r})")
+        s = load()
+        s["updates"] = {"at": datetime.datetime.now().isoformat(timespec="seconds"),
+                        "cards": installed_cards, "integrations": [u["full_name"] for u in installed_ints],
+                        "deferred": deferred, "failed": failed}
+        if installed_ints:
+            s["update_batch"] = {"at": s["updates"]["at"], "phase": "verifying",
+                                 "failing": pre_failing or {}, "cards": installed_cards,
+                                 "repos": [{k: u.get(k) for k in ("entity_id", "repository_id", "full_name",
+                                                                   "domain", "installed_version", "latest_version",
+                                                                   "local_path", "backup")}
+                                           for u in installed_ints]}
+            save(s)
+            names = ", ".join(u["full_name"] for u in installed_ints)
+            notify("updates", "HA: installing Marketplace integrations",
+                   f"Installed {len(installed_ints)} integration update(s): {names}. Restarting Home Assistant now.",
+                   key=f"updates:start:{s['updates']['at']}")
+            log(f"updates: restarting Home Assistant for {len(installed_ints)} integration update(s)")
+            service("homeassistant/restart", {})
+            return
+        s["updates"]["last"] = {"at": s["updates"]["at"], "result": "cards updated",
+                                "repos": [], "cards": installed_cards}
+        save(s)
+        if failed and not installed_cards:
+            notify("updates", "HA: Marketplace updates failed",
+                   f"Could not update: {', '.join(failed)}. See the log.", key="updates:failed")
+        elif installed_cards:
+            notify("updates", "HA: Marketplace cards updated",
+                   f"Updated {len(installed_cards)} Marketplace card(s): {', '.join(installed_cards)}.",
+                   key="updates:cards")
+        log(f"updates: cards={len(installed_cards)} integrations=0 deferred={deferred} failed={failed}")
+    except Exception as e:
+        log(f"updates failed: {e!r}")
+
 def repairs_health(dry_run=False):
     """Read HA's repair issues, dismiss provably stale ones and handle dead Marketplace repositories.
     Never raises: a websocket failure is logged and leaves the previous snapshot in place."""
@@ -2498,6 +2864,7 @@ def write_status():
                "watched": s.get("last_watched") or [], "jobs": s.get("last_jobs") or [],
                "shadow": shadow, "network": s.get("network") or {},
                "repairs": s.get("repairs") or {},
+               "updates": s.get("updates") or {},
                "last_event": last_event, "recent_log": recent,
                "strip": strip, "strip_summary": strip_summary,
                "heartbeat_at": hb_at, "heartbeat_age_seconds": hb_age,
@@ -2521,6 +2888,12 @@ def repairs(dry_run=False):
     """Manual run: refresh the repair picture (and act on the safe categories), then rewrite the dashboard status.
     With --dry-run it only logs what it would do."""
     repairs_health(dry_run=dry_run)
+    if not dry_run:
+        write_status()
+
+def updates(dry_run=False):
+    """Install pending Marketplace updates; integrations only inside updates_window, then restart and verify."""
+    update_all(dry_run=dry_run)
     if not dry_run:
         write_status()
 
@@ -2653,9 +3026,9 @@ if __name__ == "__main__":
             try: log(f"probe {name}: ok {f()}")
             except Exception as e: log(f"probe {name}: FAIL {e!r}")
         sys.exit()
-    if cmd not in ("preflight", "check", "sweep", "diagnose", "dryrun", "status", "heartbeat", "backup_health", "network", "repairs"):
+    if cmd not in ("preflight", "check", "sweep", "diagnose", "dryrun", "status", "heartbeat", "backup_health", "network", "repairs", "updates"):
         sys.exit(f"usage: {sys.argv[0]} preflight|check|sweep|diagnose <domain..>|dryrun <version>"
-                 f"|status|heartbeat|backup_health|network|repairs [--dry-run]|selftest")
+                 f"|status|heartbeat|backup_health|network|repairs [--dry-run]|updates [--dry-run]|selftest")
     fg = "--fg" in sys.argv
     if not fg:                                    # detach: shell_command times out at 60s and waits for pipe EOF
         if os.fork():
@@ -2674,6 +3047,8 @@ if __name__ == "__main__":
             dryrun([a for a in sys.argv[2:] if not a.startswith("--")][0])
         elif cmd == "repairs":
             repairs("--dry-run" in sys.argv)
+        elif cmd == "updates":
+            updates("--dry-run" in sys.argv)
         else:
             globals()[cmd]()
         try:                                        # a success ends the streak

@@ -13,6 +13,12 @@
   "repairs_auto": true,
   "repairs_settle_min": 15,
   "marketplace_remove": true,
+  "updates_auto": true,
+  "updates_window": [
+    3,
+    6
+  ],
+  "updates_skip": [],
   "down_hours": {},
   "ignore": [],
   "ha_url": "http://localhost:8123",

@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.8.0
+
+- **Marketplace updates are handled.** Every day at 03:30: frontend/card updates install immediately (backed up, no
+  restart); integration updates install inside `updates_window`, restart Home Assistant once, and the normal
+  post-start check verifies the config entries. New failures roll the whole batch back to its previous versions (or
+  the per-repo backup), restart again, and send a time-sensitive notice.
+- New config: `updates_auto` (default on), `updates_window` (`[3, 6]`), `updates_skip` (`[]`). `updates --dry-run`
+  shows the plan.
+- The updater accepts the Marketplace first-run warning once for its admin user (an automation call has no user
+  context) and persists the batch state so a rollback survives the restart.
+- The dashboard shows the last Marketplace update result.
+
 ## 2.7.0
 
 - **Repairs are handled, not just reported.** Every 30-minute sweep now dismisses stale "service not found" repairs

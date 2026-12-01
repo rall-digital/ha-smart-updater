@@ -54,6 +54,8 @@ views:
               ## Integrations
               {% if ups %}{% for u in ups %}- **{{ u.name }}** — {{ u.attributes.installed_version }} → {{ u.attributes.latest_version }}
               {% endfor %}{% else %}Nothing waiting for an update.{% endif %}
+              {% set last = (state_attr('sensor.smart_updater', 'updates') or {}).get('last') or {} %}{% if last.get('at') %}
+              *Last Marketplace update {{ last.at[11:16] }}: {{ last.get('result') }} ({{ (last.get('repos') or []) | length }} integrations, {{ (last.get('cards') or []) | length }} cards).*{% endif %}
           - type: markdown
             content: |
               {% set s = 'sensor.smart_updater' %}
