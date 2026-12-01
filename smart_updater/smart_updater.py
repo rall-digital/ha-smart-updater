@@ -1702,10 +1702,11 @@ def repairs_health():
         issues.sort(key=lambda x: x["severity"] != "error")                 # then errors first (stable)
         errors = [i for i in issues if i["severity"] == "error"]
         warns = [i for i in issues if i["severity"] != "error"]
+        slim = [{k: i.get(k) for k in ("issue_id", "domain", "severity", "label", "fixable")} for i in issues]
         prev = s.get("repairs") or {}
         first = not prev.get("at")
         s["repairs"] = {"at": now, "count": len(issues), "errors": len(errors), "warnings": len(warns),
-                        "ignored": ignored, "issues": issues[:12], "error_ids": [i["issue_id"] for i in errors],
+                        "ignored": ignored, "issues": slim[:12], "error_ids": [i["issue_id"] for i in errors],
                         "error": None}
         save(s)                                               # before notify(): notify re-loads and saves
         if first:

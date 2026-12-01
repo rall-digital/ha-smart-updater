@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.6.1
+
+- **Fix:** the repairs list in `sensor.smart_updater` carried timestamps and `breaks_in_ha_version` the dashboard never
+  reads, adding about 1 KB to the status attributes. Only id, domain, severity, label and fixable are kept now,
+  leaving more headroom under Home Assistant's 16 KB recorder limit.
+
 ## 2.6.0
 
 - **Repairs, visible at last.** Every 30-minute sweep now reads Home Assistant's own repair issues over the local
