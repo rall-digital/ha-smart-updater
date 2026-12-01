@@ -178,19 +178,23 @@ def verify_concerns(concerns, domains=(), base="/config"):
     out = []
     for c in concerns:
         tok = c["token"]
+        # the AI sometimes names an integration the way it is printed ("ZHA", "TP-Link"); match a few sane forms
+        forms = {tok, tok.lower(), tok.lower().replace("-", "_"), tok.lower().replace(" ", "_"),
+                 re.sub(r"[-_\s]", "", tok.lower())} - {""} or {tok}
         files = {}
         for p in paths:
             try:
                 with open(p, encoding="utf-8", errors="replace") as f:
-                    n = f.read().count(tok)
+                    text = f.read()
             except OSError:
                 continue
+            n = max(text.count(t) for t in forms)
             if n:
                 files[os.path.basename(p)] = n
-        ents_hit = len(by_plat.get(tok, []))          # entities provided by that integration
-        configured = tok in set(domains)
+        ents_hit = max(len(by_plat.get(t, [])) for t in forms)   # entities provided by that integration
+        configured = bool(forms & set(domains))
         out.append({**c, "files": files, "entities": ents_hit, "configured": configured,
-                    "ignored": tok in IGNORE,
+                    "ignored": bool(forms & set(IGNORE)),
                     "used": bool(files) or ents_hit > 0 or configured})
     return out
 
@@ -323,6 +327,10 @@ def selftest():
     assert v[0]["files"] == {"configuration.yaml": 1, "p.yaml": 1} and v[0]["used"] and not v[0]["configured"], v
     assert v[1]["used"] is False and v[1]["files"] == {}, v
     assert verify_concerns([{"token": "hue", "why": ""}], ("hue",), d)[0]["used"] is True
+    assert verify_concerns([{"token": "Lutron-Caseta", "why": ""}], (), d)[0]["files"] == \
+        {"configuration.yaml": 1, "p.yaml": 1}                                     # printed form still matches
+    assert verify_concerns([{"token": "ZHA", "why": ""}], ("zha",), d)[0]["configured"] is True
+    assert verify_concerns([{"token": "TP-Link", "why": ""}], ("tplink",), d)[0]["configured"] is True
     assert plain("**CAUSE:** boom\n[issue #1](https://x/1)") == "CAUSE: boom issue #1 (https://x/1)"
     assert plain("a\n\nb") == "a b" and len(plain("x" * 900)) == 400
     assert summarize("X\nCAUSE: a\nKNOWN BUG: b\nDO: c") == "CAUSE: a DO: c"
@@ -344,6 +352,7 @@ def selftest():
     try:
         IGNORE = ("tplink",)
         assert verify_concerns([{"token": "tplink", "why": ""}], ("tplink",), d)[0]["ignored"] is True
+        assert verify_concerns([{"token": "TP-Link", "why": ""}], ("tplink",), d)[0]["ignored"] is True
         assert verify_concerns([{"token": "hue", "why": ""}], ("hue",), d)[0]["ignored"] is False
         vp = verify_prompt("2026.10.2", "2026.11.3",
                            [{"token": "tplink", "why": "auth", "configured": True, "entities": 60,

@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.6.2
+
+- **Fix:** concern tokens are matched against this house case- and hyphen-insensitively. The AI sometimes names an
+  integration the way it is printed ("ZHA", "TP-Link", "SensorPush"); the scan looked for that exact string, found
+  nothing, and reported the integration as unused, which could drop a real risk. The scan now tries the token,
+  lowercased, and its hyphen/space-to-underscore forms, and the `ignore` check uses the same forms.
+
 ## 2.6.1
 
 - **Fix:** the repairs list in `sensor.smart_updater` carried timestamps and `breaks_in_ha_version` the dashboard never
