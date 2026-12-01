@@ -263,19 +263,29 @@ command_line:
         - soak_remaining_hours
         - ai_risk
         - ai_fixed
+        - concerns
         - verdict
         - blocked
+        - blocked_reasons
+        - blocked_config
         - window
         - failing
         - ignored_failing
         - watched
         - jobs
+        - shadow
+        - network
+        - repairs
         - strip
         - strip_summary
+        - first_run
+        - strip_days
         - last_event
         - diagnosis
         - diagnosis_version
         - recent_log
+        - heartbeat_at
+        - heartbeat_age_seconds
         - last_stall_seconds
         - last_stall_at
         - backup_ok
@@ -285,7 +295,8 @@ command_line:
       scan_interval: 60
 ```
 
-If the sensor is not installed, holds are pushed once per version so nothing goes silent.
+If the sensor is not installed, holds are pushed once per version so nothing goes silent; a hold longer than
+`hold_notice_hours` is pushed once either way.
 
 The `state` is `idle`, `soaking`, `holding`, `blocked` or `installing`. The dashboard also reads `jobs` (the
 house's jobs, with `state` and the `broken` domains), `strip` (30 days, oldest first, `g` quiet / `a` update /
