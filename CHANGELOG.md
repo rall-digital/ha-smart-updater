@@ -1,5 +1,28 @@
 # Changelog
 
+## 2.6.0
+
+- **Repairs, visible at last.** Every 30-minute sweep now reads Home Assistant's own repair issues over the local
+  websocket (`repairs/list_issues`) and puts them on the Subutai dashboard and in `sensor.smart_updater`: counts, the
+  first few issues, and a link to Home Assistant's Repairs page. A new `error`-severity issue is pushed once; warnings
+  are dashboard-only; `ignore`d issues are counted, not listed. The first run baselines the existing issues so nobody
+  gets a retroactive burst. The updater never dismisses or fixes a repair.
+- **The second AI pass now sees the issue text.** It used to be told to judge "the issues above" without being given
+  them; it could only drop integrations this house does not use, so an open issue about a *different* integration
+  (the `alexa_media` vs `alexa_devices` mix-up) counted as risk. It now gets the same issue lines as the first pass,
+  sees which concerns are in `ignore` (already broken here), and is told to reject a different integration.
+- **A long hold is no longer silent.** A release held for `hold_notice_hours` (72 h by default) is pushed once, with
+  the reason; the badge stays hidden and the daily reassessment continues. `0` disables the notice.
+- **Dashboard synced.** The example dashboard in the repo now matches the deployed one, and has the Repairs card and
+  the repair count in "Needs attention".
+- The websocket client is standard-library only (no `aiohttp`/`websockets` dependency); a websocket failure degrades
+  to "Could not read repairs" and never affects updates or rollbacks.
+
+## 2.5.2
+
+- Per-domain minimum down time (`down_hours`) for the integration sweep, so a flaky cloud integration can have a
+  longer fuse than `stuck_min`. This was already running on this house; the repo now matches the deployed script.
+
 ## 2.5.1
 
 - **Fix:** the silent test counted stateless entities as failures. Buttons, scenes and input buttons are `unknown`

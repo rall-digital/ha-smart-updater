@@ -4,6 +4,7 @@
   preflight  core update pending: AI reads release notes + GitHub issues; soak, hold, install now, or wait for the window
   check      on HA start: diff failing integrations vs pre-update snapshot; new failure -> roll back + block + AI diagnosis
   sweep      every 30 min: a NEW integration failure that had been healthy -> one plain-text alert
+  repairs    read Home Assistant's repair issues; dashboard picture + one push per new error
   heartbeat  every minute: liveness file; a gap over stall_min is reported once, with an incident snapshot
   backup_health  daily: newest Supervisor backup under 36h old and containing the HA config
   status     rewrite /config/www/smart_updater_status.json for the dashboard
@@ -11,7 +12,7 @@
 
 Rollback is deterministic; the AI only advises/diagnoses. State: state.json next to this file.
 Settings: config.json next to this file (see README). MIT License, (c) 2026 RALL DIGITAL LLC."""
-import datetime, json, os, platform, re, shutil, sys, time, urllib.error, urllib.parse, urllib.request
+import base64, datetime, hashlib, json, os, platform, re, shutil, socket, ssl, struct, sys, time, urllib.error, urllib.parse, urllib.request
 from collections import Counter
 
 DIR = os.path.dirname(os.path.abspath(__file__))
@@ -26,6 +27,7 @@ DEFAULTS = {"ai_entity": "ai_task.openai_ai_task",            # any ai_task enti
             "soak_hours": 168,                                 # wait this long after a release before installing it (0 = off)
             "stuck_min": 30,                                   # sweep: an integration failing this long is eligible to alert
             "stall_min": 15,                                   # heartbeat: a gap this long is a stall worth reporting
+            "hold_notice_hours": 72,                           # preflight: push once when a soaked release has been held this long (0 = off)
             "down_hours": {},                                  # sweep: per-domain minimum down time before alerting, e.g. {"smartthinq_sensors": 24}
             "ignore": [],                                      # domains that are known-broken and must never alert
             "watch": [],                                       # domains always shown on the dashboard, healthy or not
@@ -94,11 +96,17 @@ def load_config(path):
                                                 and v >= 0 for k, v in down_hours.items())):
         problems.append(f"config.json: down_hours must map a domain to hours, got {down_hours!r}; ignored")
         down_hours = {}
+    try:
+        hold_notice = int(c["hold_notice_hours"])
+        assert hold_notice >= 0
+    except (TypeError, ValueError, AssertionError):
+        problems.append(f"config.json: bad hold_notice_hours {c['hold_notice_hours']!r}; using {DEFAULTS['hold_notice_hours']}")
+        hold_notice = DEFAULTS["hold_notice_hours"]
     return (c["ai_entity"], notify, c["core_update"], window, soak, stuck, stall, ha_url,
-            tuple(blocked), tuple(ignored), tuple(watch), dict(jobs), dict(down_hours), www, problems)
+            tuple(blocked), tuple(ignored), tuple(watch), dict(jobs), dict(down_hours), www, hold_notice, problems)
 
 (AI_ENTITY, NOTIFY, CORE_UPDATE, WINDOW, SOAK_HOURS, STUCK_MIN, STALL_MIN, HA_URL, BLOCKED_VERSIONS,
- IGNORE, WATCH, JOBS, DOWN_HOURS, WWW_DIR, CONFIG_PROBLEMS) = load_config(os.path.join(DIR, "config.json"))
+ IGNORE, WATCH, JOBS, DOWN_HOURS, WWW_DIR, HOLD_NOTICE_HOURS, CONFIG_PROBLEMS) = load_config(os.path.join(DIR, "config.json"))
 FAILING = ("setup_error", "setup_retry", "migration_error")
 STALE_MIN = 120          # a pre-update snapshot older than this means check() never ran for that install
 SETTLE_MIN = 15          # pre younger than this at check() time: the install hasn't been applied yet
@@ -182,6 +190,7 @@ def verify_concerns(concerns, domains=(), base="/config"):
         ents_hit = len(by_plat.get(tok, []))          # entities provided by that integration
         configured = tok in set(domains)
         out.append({**c, "files": files, "entities": ents_hit, "configured": configured,
+                    "ignored": tok in IGNORE,
                     "used": bool(files) or ents_hit > 0 or configured})
     return out
 
@@ -189,6 +198,33 @@ def fix_lines(notes, domains, top=10):
     """Release-note lines that mention one of the domains (or its first word, or its pip-style name)."""
     keys = {k for d in domains for k in (d.lower(), d.lower().replace("_", "-"), d.split("_")[0].lower()) if len(k) >= 3}
     return [l.strip() for l in (notes or "").splitlines() if any(k in l.lower() for k in keys)][:top]
+
+def repair_label(issue):
+    """Short human label for a repair issue, from whichever placeholders it carries."""
+    ph = issue.get("translation_placeholders") or {}
+    parts = []
+    if isinstance(ph, dict):
+        for k in ("name", "service", "reason"):
+            v = ph.get(k)
+            if v and str(v) not in parts:
+                parts.append(str(v))
+        if not parts:                                  # no name/service/reason: the id is the only useful handle
+            for k in ("entity_id", "repository_id"):
+                v = ph.get(k)
+                if v and str(v) not in parts:
+                    parts.append(str(v))
+    base = " — ".join(parts) or issue.get("issue_id") or "repair"
+    if issue.get("translation_key"):
+        base += f" ({issue['translation_key']})"
+    return base[:100]
+
+def new_repair_errors(prev_ids, issues):
+    """Error-severity issues not in the previous snapshot. No snapshot at all means baseline: nothing is new."""
+    if prev_ids is None:
+        return []
+    prev = set(prev_ids)
+    return [i for i in issues
+            if i.get("severity") == "error" and not i.get("ignored") and i.get("issue_id") not in prev]
 
 def decide(ai, hour, soak_left=0):
     """install | wait | hold. Soak first; a high risk always holds, even for a release that fixes our old problem;
@@ -231,7 +267,7 @@ def summarize(diag, limit=320):
     return plain(" ".join(keep), limit)
 
 def selftest():
-    global WINDOW, SOAK_HOURS
+    global WINDOW, SOAK_HOURS, IGNORE
     WINDOW = tuple(DEFAULTS["window"])                 # the asserts below assume the default settings, whatever config.json says
     SOAK_HOURS = DEFAULTS["soak_hours"]
     entries = [{"entry_id": "a", "domain": "lutron_caseta", "state": "setup_retry"},
@@ -293,6 +329,56 @@ def selftest():
     assert summarize("") == ""
     assert is_stateless("button.north_reboot") and is_stateless("scene.rall_on")
     assert not is_stateless("sensor.north_cpu_usage") and not is_stateless("binary_sensor.south_status")
+    # v2.6: repairs labels, new-error diff, verify-prompt evidence, websocket framing
+    assert repair_label({"translation_key": "service_not_found",
+                         "translation_placeholders": {"name": "Wet Clothes - Clear",
+                                                      "service": "input_boolean.turn_off"}}) \
+        == "Wet Clothes - Clear — input_boolean.turn_off (service_not_found)"
+    assert repair_label({"issue_id": "no_placeholders"}) == "no_placeholders"
+    ri = [{"issue_id": "a", "severity": "error"}, {"issue_id": "b", "severity": "warning"},
+          {"issue_id": "c", "severity": "error"}, {"issue_id": "d", "severity": "error", "ignored": True}]
+    assert new_repair_errors(None, ri) == []                                   # no snapshot = baseline
+    assert [i["issue_id"] for i in new_repair_errors(["a"], ri)] == ["c"]
+    assert new_repair_errors(["a", "c"], ri) == []
+    saved_ignore = IGNORE
+    try:
+        IGNORE = ("tplink",)
+        assert verify_concerns([{"token": "tplink", "why": ""}], ("tplink",), d)[0]["ignored"] is True
+        assert verify_concerns([{"token": "hue", "why": ""}], ("hue",), d)[0]["ignored"] is False
+        vp = verify_prompt("2026.10.2", "2026.11.3",
+                           [{"token": "tplink", "why": "auth", "configured": True, "entities": 60,
+                             "files": {}, "ignored": True}],
+                           "- issue title [open] https://github.com/home-assistant/core/issues/194565", [])
+        assert "https://github.com/home-assistant/core/issues/194565" in vp
+        assert "known broken here (ignored)" in vp and "different integration" in vp
+    finally:
+        IGNORE = saved_ignore
+    import threading
+    ws_a, ws_b = socket.socketpair()
+    try:
+        _ws_send_frame(ws_a, 0x1, b"hello")
+        assert _ws_recv_frame(ws_b) == (True, 1, b"hello")
+        _ws_send_frame(ws_a, 0x1, b"x" * 200)                                  # 126 length
+        assert _ws_recv_frame(ws_b)[2] == b"x" * 200
+        t = threading.Thread(target=lambda: _ws_send_frame(ws_a, 0x1, b"y" * 70000))
+        t.start()
+        assert _ws_recv_frame(ws_b)[2] == b"y" * 70000                         # 127 length
+        t.join()
+        payload = b"abc"                                                       # server frames are unmasked
+        ws_b.sendall(bytes([0x81, len(payload)]) + payload)
+        assert _ws_recv_frame(ws_a)[2] == payload
+        def pinger():
+            _ws_send_frame(ws_b, 0x9, b"p")
+            _ws_send_frame(ws_b, 0x1, b"after-ping")
+        t = threading.Thread(target=pinger)
+        t.start()
+        op, msg = _ws_recv_message(ws_a)
+        t.join()
+        assert (op, msg) == (1, b"after-ping"), (op, msg)
+        assert _ws_recv_frame(ws_b)[1:] == (0xA, b"p")                         # ping got a pong
+    finally:
+        ws_a.close()
+        ws_b.close()
     selftest_network()
     selftest_deep()
     selftest_config()
@@ -371,11 +457,17 @@ def selftest_config():
         return load_config(p)
     *vals, probs = load_config(os.path.join(d, "missing.json"))
     assert vals == ["ai_task.openai_ai_task", None, "update.home_assistant_core_update", (3, 5), 168, 30, 15,
-                    "http://localhost:8123", (), (), (), {}, {}, "/config/www"], vals
+                    "http://localhost:8123", (), (), (), {}, {}, "/config/www", 72], vals
     assert len(probs) == 1 and "notify" in probs[0]                                  # missing NOTIFY is loud
     *vals, probs = cfg('{"notify": "notify.mobile_app_x", "ai_entity": "ai_task.y", "window": [1, 2], "stuck_min": 5}')
     assert vals == ["ai_task.y", "notify/mobile_app_x", "update.home_assistant_core_update", (1, 2), 168, 5, 15,
-                    "http://localhost:8123", (), (), (), {}, {}, "/config/www"] and probs == []
+                    "http://localhost:8123", (), (), (), {}, {}, "/config/www", 72] and probs == []
+    assert cfg('{"notify": "notify.a", "down_hours": {"smartthinq_sensors": 24}}')[-4] == {"smartthinq_sensors": 24}
+    *vals, probs = cfg('{"notify": "notify.a", "down_hours": {"smartthinq_sensors": "y"}}')
+    assert vals[-3] == {} and any("down_hours" in p for p in probs)
+    assert cfg('{"notify": "notify.a", "hold_notice_hours": 0}')[-2] == 0
+    *vals, probs = cfg('{"notify": "notify.a", "hold_notice_hours": "soon"}')
+    assert vals[-1] == 72 and any("hold_notice_hours" in p for p in probs)
     assert cfg('{"notify": "notify.a", "blocked_versions": ["2026.1.1"]}')[8] == ("2026.1.1",)
     *vals, probs = cfg('{"notify": "notify.a", "blocked_versions": "2026.1.1"}')
     assert vals[8] == () and any("blocked_versions" in p for p in probs)
@@ -404,7 +496,8 @@ def selftest_flows():
     import tempfile
     g = globals()
     saved = {k: g[k] for k in ("STATE", "LOG", "version", "entries", "ha", "service", "sup", "notify", "diagnose", "gh_issues", "ai", "http",
-                               "BLOCKED_VERSIONS", "SOAK_HOURS", "IGNORE", "write_status")}
+                               "BLOCKED_VERSIONS", "SOAK_HOURS", "IGNORE", "write_status", "DOWN_HOURS",
+                               "HOLD_NOTICE_HOURS", "repairs_health")}
     fake = {"v": "1.0", "entries": [], "calls": [], "latest": "1.1", "now": datetime.datetime(2026, 1, 1, 4, 0),
             "skipped": None, "ai": "RISK: low"}
     class FakeDT(datetime.datetime):
@@ -425,6 +518,7 @@ def selftest_flows():
     g.update(STATE=os.path.join(d, "s.json"), LOG=os.path.join(d, "log"), version=lambda: fake["v"],
              entries=lambda: fake["entries"], ha=fha, sup=fsup, gh_issues=lambda *a, **k: [], ai=lambda *a: fake["ai"],
              service=fservice, BLOCKED_VERSIONS=(), SOAK_HOURS=0, IGNORE=(), write_status=lambda: None,
+             DOWN_HOURS={}, HOLD_NOTICE_HOURS=72, repairs_health=lambda: None,
              notify=lambda kind, title, message, key=None, urgent=False: fake["calls"].append(("notify", kind, title)),
              diagnose=lambda ds: "diag", http=lambda *a, **k: {"body": ""})
     datetime.datetime, time.sleep = FakeDT, lambda s: None
@@ -506,6 +600,18 @@ def selftest_flows():
         preflight()
         assert installs() == 0 and fake["calls"].count(skip) == 2
         assert not [c for c in fake["calls"] if c[0] == "notify"], fake["calls"]
+        # v2.6: a hold older than hold_notice_hours pushes once, then never again
+        fresh(datetime.datetime(2026, 2, 10, 4, 0), ai="RISK: high")
+        preflight()                                            # first hold: clock starts, no push
+        assert not [c for c in fake["calls"] if c[0] == "notify"], fake["calls"]
+        fake.update(skipped=None)
+        fake["now"] += datetime.timedelta(hours=73)
+        preflight()                                            # 73 h: one held notice
+        assert len([c for c in fake["calls"] if c[0] == "notify" and c[1] == "held"]) == 1, fake["calls"]
+        fake.update(skipped=None)
+        fake["now"] += datetime.timedelta(hours=1)
+        preflight()
+        assert len([c for c in fake["calls"] if c[0] == "notify" and c[1] == "held"]) == 1, fake["calls"]
         # v1.1: a rolled-back bad version is blocked
         fresh(datetime.datetime(2026, 2, 6, 4, 0), v="1.1", entries=[{"entry_id": "x", "domain": "hue", "state": "setup_retry"}])
         save({"last_good": "1.0", "pre": {"version": "1.0", "failing": {}, "at": (fake["now"] - datetime.timedelta(minutes=20)).isoformat()}})
@@ -535,7 +641,8 @@ def selftest_v2():
     import tempfile
     g = globals()
     keys = ("STATE", "LOG", "NOTIFY", "service", "version", "entries", "ha", "sup", "diagnose",
-            "write_status", "SOAK_HOURS", "IGNORE", "WATCH", "JOBS", "DOWN_HOURS", "WWW_DIR", "STUCK_MIN")
+            "write_status", "SOAK_HOURS", "IGNORE", "WATCH", "JOBS", "DOWN_HOURS", "WWW_DIR", "STUCK_MIN",
+            "HOLD_NOTICE_HOURS", "repairs_health")
     saved = {k: g[k] for k in keys}
     d = tempfile.mkdtemp()
     calls = []
@@ -554,7 +661,8 @@ def selftest_v2():
              service=lambda ds, data, **kw: calls.append((ds, data)), version=lambda: fake["v"],
              entries=lambda: fake["entries"], ha=fha, sup=lambda *a, **kw: {},
              diagnose=lambda ds: "CAUSE: upstream\nDO: nothing", STUCK_MIN=30, SOAK_HOURS=0,
-             IGNORE=("wyoming",), WWW_DIR=os.path.join(d, "www"))
+             IGNORE=("wyoming",), WWW_DIR=os.path.join(d, "www"),
+             HOLD_NOTICE_HOURS=72, repairs_health=lambda: None)
     datetime.datetime = FakeDT
     try:
         notify("k", "t", "**hello** [i](https://x)", key="k")
@@ -687,6 +795,128 @@ def ha(path, method="GET", body=None, timeout=60):
 
 def service(domain_service, data, response=False, timeout=60):
     return ha(f"/services/{domain_service}" + ("?return_response" if response else ""), "POST", data, timeout)
+
+# ---------- Home Assistant websocket (standard library only; no aiohttp/websockets at runtime) ----------
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+WS_MAX = 1_048_576
+
+def _ws_target():
+    u = urllib.parse.urlsplit(HA_URL)
+    scheme = "wss" if u.scheme == "https" else "ws"
+    return scheme, (u.hostname or "localhost"), (u.port or (443 if scheme == "wss" else 8123))
+
+def _ws_send_frame(sock, opcode, payload):
+    payload = payload if isinstance(payload, (bytes, bytearray)) else str(payload).encode()
+    n = len(payload)
+    header = bytearray([0x80 | opcode])                      # FIN + opcode
+    if n < 126:
+        header.append(0x80 | n)
+    elif n < 65536:
+        header.append(0x80 | 126)
+        header += struct.pack(">H", n)
+    else:
+        header.append(0x80 | 127)
+        header += struct.pack(">Q", n)
+    mask = os.urandom(4)
+    header += mask
+    sock.sendall(bytes(header) + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+
+def _ws_recv_exact(sock, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise RuntimeError("websocket closed")
+        buf += chunk
+    return buf
+
+def _ws_recv_frame(sock):
+    h = _ws_recv_exact(sock, 2)
+    fin, opcode, masked, n = bool(h[0] & 0x80), h[0] & 0x0F, bool(h[1] & 0x80), h[1] & 0x7F
+    if n == 126:
+        n = struct.unpack(">H", _ws_recv_exact(sock, 2))[0]
+    elif n == 127:
+        n = struct.unpack(">Q", _ws_recv_exact(sock, 8))[0]
+    if n > WS_MAX:
+        raise RuntimeError(f"websocket frame too large ({n} bytes)")
+    mask = _ws_recv_exact(sock, 4) if masked else None
+    data = _ws_recv_exact(sock, n) if n else b""
+    if mask:
+        data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+    return fin, opcode, data
+
+def _ws_recv_message(sock):
+    parts, opcode = [], None
+    while True:
+        fin, op, data = _ws_recv_frame(sock)
+        if op == 0x9:                                        # ping -> pong
+            _ws_send_frame(sock, 0xA, data)
+            continue
+        if op == 0xA:
+            continue
+        if op == 0x8:
+            raise RuntimeError("websocket closed")
+        if op in (0x1, 0x2):
+            opcode, parts = op, [data]
+        elif op == 0x0 and opcode:
+            parts.append(data)
+        else:
+            raise RuntimeError(f"unexpected websocket opcode {op}")
+        if fin:
+            return opcode, b"".join(parts)
+
+def ws_cmd(cmd, payload=None, timeout=15):
+    """One Home Assistant websocket command (auth, send, one result). Returns the result; raises on failure."""
+    scheme, host, port = _ws_target()
+    tok = open(os.path.join(DIR, ".token")).read().strip()
+    key = base64.b64encode(os.urandom(16)).decode()
+    sock = socket.create_connection((host, port), timeout=timeout)
+    try:
+        if scheme == "wss":
+            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+        sock.settimeout(timeout)
+        sock.sendall((f"GET /api/websocket HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\n"
+                      f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
+        head = b""
+        while b"\r\n\r\n" not in head:
+            c = sock.recv(1)
+            if not c:
+                raise RuntimeError("websocket handshake closed")
+            head += c
+        status, headers = head.split(b"\r\n", 1)[0].decode(errors="replace"), head.decode(errors="replace").lower()
+        if " 101 " not in status + " ":
+            raise RuntimeError(f"websocket handshake failed: {status}")
+        expect = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode().lower()
+        if f"sec-websocket-accept: {expect}" not in headers:
+            raise RuntimeError("websocket handshake: bad accept key")
+
+        def read_json():
+            op, data = _ws_recv_message(sock)
+            if op != 0x1:
+                raise RuntimeError("websocket: binary message")
+            return json.loads(data.decode())
+
+        msg = read_json()
+        if msg.get("type") != "auth_required":
+            raise RuntimeError(f"websocket: expected auth_required, got {msg.get('type')!r}")
+        _ws_send_frame(sock, 0x1, json.dumps({"type": "auth", "access_token": tok}))
+        msg = read_json()
+        if msg.get("type") != "auth_ok":
+            raise RuntimeError(f"websocket auth failed: {msg.get('message') or msg.get('type')}")
+        _ws_send_frame(sock, 0x1, json.dumps({"id": 1, "type": cmd, **(payload or {})}))
+        while True:
+            msg = read_json()
+            if msg.get("id") != 1:
+                continue
+            if not msg.get("success"):
+                err = msg.get("error") or {}
+                raise RuntimeError(f"{cmd}: {err.get('message') or 'failed'}")
+            return msg.get("result") or {}
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
 
 def notify(kind, title, message, key=None, urgent=False):
     """One plain-text push. Same key at most once per 24 h unless urgent. Every call is logged first."""
@@ -973,9 +1203,34 @@ def preflight():
     left = soak_remaining(cache)
     d = decide(cache["ai"], datetime.datetime.now().hour, left)
     log(f"preflight {latest}: risk={cache['ai']['risk']} soak={left:.0f}h -> {d}")
+    now = datetime.datetime.now()
+    hold = s.get("hold") or {}
+    if d == "hold" and left <= 0:
+        if hold.get("version") != latest:          # a new hold starts now
+            s["hold"] = {"version": latest, "since": now.isoformat(timespec="seconds")}
+            save(s)
+        try:
+            age_h = (now - parse_dt(hold.get("since"))).total_seconds() / 3600 if hold.get("version") == latest else 0
+        except (TypeError, ValueError):
+            age_h = 0
+        if HOLD_NOTICE_HOURS and age_h >= HOLD_NOTICE_HOURS and latest not in (s.get("held_notified") or {}):
+            reasons = ", ".join(c["token"] for c in (cache.get("concerns") or [])
+                                if c.get("used") and not c.get("ignored")) or "see the dashboard"
+            notify("held", f"HA: {latest} is being held",
+                   f"Not installing {latest}: risk={cache['ai']['risk']} ({reasons}). It stays hidden from HA's "
+                   f"Updates page until it clears. See the Subutai dashboard.", key=f"held:{latest}")
+            s = load()                             # notify() saved notify_log; do not clobber it below
+            held = s.setdefault("held_notified", {})
+            held[latest] = now.isoformat()
+            s["held_notified"] = dict(sorted(held.items(), key=lambda kv: kv[1])[-10:])
+            save(s)
+    elif hold:                                     # no longer a hold (installed, soaked, or blocked): forget it
+        s.pop("hold", None)
+        save(s)
     if d == "hold" and not dashboard_present():    # no dashboard to read: say it once per version
         notify("held", f"HA: {latest} held",
                f"Not installing it yet. {summarize(cache.get('text', ''))}", key=f"held:{latest}")
+        s = load()
     if d in ("wait", "hold") and badge:
         clear_badge()                             # hides HA's badge only; preflight still installs it later
     save(s)
@@ -992,6 +1247,43 @@ def dryrun(latest):
     if c.get("concerns"):
         log("DRYRUN concerns: " + json.dumps(c["concerns"])[:900])
     log(f"DRYRUN {latest}: {c['ai']} soak={left:.0f}h -> {d}\n{c.get('verify_text', '')}\n{c['text']}")
+
+def verify_prompt(v_now, latest, concerns, issues_text, fixes=()):
+    """The second AI pass: the same issue evidence as the first pass, judged against this house's own use."""
+    lines = []
+    for i, c in enumerate(concerns, 1):
+        where = []
+        if c.get("configured"):
+            where.append("integration configured")
+        if c.get("files"):
+            where.append("config: " + ", ".join(f"{k} x{v}" for k, v in c["files"].items()))
+        if c.get("entities"):
+            where.append(f"{c['entities']} entities")
+        if c.get("ignored"):
+            where.append("known broken here (ignored)")
+        lines.append(f"{i}. {c['token']} — {c['why']}\n   used here: {'; '.join(where) if where else 'not used'}")
+    return f"""A Home Assistant Core update {v_now} -> {latest} is pending. A first analysis listed suspected
+breaking changes. A local scan then checked whether THIS house uses each one.
+{chr(10).join(lines)}
+
+Recent GitHub issues mentioning {latest} ([open] = unresolved, [closed] = resolved):
+{issues_text}
+{chr(10).join(fixes)}
+
+Rules:
+- A concern this house does not use is not risk.
+- A concern it does use is risk only if the release notes or the issues above show this release changes that thing.
+- The "used here" line is a scan of this house and is authoritative: entities, files or "integration configured" mean
+  the house uses that integration. Do not answer "not used" against the scan.
+- An issue names the integration it was filed against (for example "integration: alexa_devices"). An issue about a
+  different integration than the concern is not evidence for that concern.
+- A concern marked "known broken here (ignored)" is already failing on this house, so this release cannot newly break
+  it; it is not risk, though it may still be mentioned in the explanation.
+- Judge only the numbered concerns; do not introduce new ones.
+
+Answer with exactly:
+RISK: high or low
+Then one short line per concern saying whether it affects this house, with the reason."""
 
 def assess(s, v_now, latest, cache):
     published = None
@@ -1013,8 +1305,10 @@ def assess(s, v_now, latest, cache):
         since = (oi.get("at") or "")[:10]         # only issues closed after we hit the problem count as a fix
         issues += gh_issues(f"repo:home-assistant/core is:issue is:closed {d}" + (f" closed:>={since}" if since else ""), 5, closed)
     fixes = fix_lines(body, (oi or {}).get("domains", []))
+    known_broken = sorted(set(IGNORE))
     prompt = f"""Home Assistant Core update {v_now} -> {latest} is pending. Decide if it is safe for THIS house.
 Integrations in use: {', '.join(domains)}
+{f'Known-broken integrations here (already failing; not risk): {", ".join(known_broken)}' if known_broken else ''}
 Release notes (truncated):
 {notes}
 Recent GitHub issues mentioning {latest} ([open] = unresolved, [closed] = resolved):
@@ -1041,25 +1335,8 @@ CONCERN: <integration domain, config key, entity id prefix, or YAML key> | <one 
     if concerns:
         verified = verify_concerns(concerns, domains)
         cache["concerns"] = verified
-        lines = []
-        for i, c in enumerate(verified, 1):
-            where = []
-            if c["configured"]:
-                where.append("integration configured")
-            if c["files"]:
-                where.append("config: " + ", ".join(f"{k} x{v}" for k, v in c["files"].items()))
-            if c["entities"]:
-                where.append(f"{c['entities']} entities")
-            lines.append(f"{i}. {c['token']} — {c['why']}\n   used here: {'; '.join(where) if where else 'not used'}")
-        verify_prompt = f"""A Home Assistant Core update {v_now} -> {latest} is pending. A first analysis listed suspected
-breaking changes. A local scan then checked whether THIS house uses each one.
-{chr(10).join(lines)}
-
-Rules: a concern this house does not use is not risk. A concern it does use is risk only if the release notes or the
-issues above show this release changes that thing. Answer with exactly:
-RISK: high or low
-Then one short line per concern saying whether it affects this house, with the reason."""
-        text2 = ai("smart_updater_verify", verify_prompt)
+        text2 = ai("smart_updater_verify",
+                   verify_prompt(v_now, latest, verified, "\n".join(issues) or "(none)", fixes))
         risk2 = parse_ai(text2)["risk"]
         if risk2:
             cache["ai"]["risk"] = risk2
@@ -1398,6 +1675,53 @@ no markdown headings."""
         f"deep={'yes' if deep else 'no'}")
     write_status()
 
+def repairs_health():
+    """Home Assistant's own repair issues over the local websocket: dashboard picture + one push per new error.
+    Never raises: a websocket failure is logged and leaves the previous snapshot in place."""
+    try:
+        s = load()
+        now = datetime.datetime.now().isoformat(timespec="seconds")
+        try:
+            res = ws_cmd("repairs/list_issues")
+            raw = (res or {}).get("issues") or []
+        except Exception as e:
+            old = s.get("repairs") or {}
+            s["repairs"] = {**old, "error": str(e)[:160], "failed_at": now}
+            save(s)
+            return log(f"repairs: unavailable ({e!r})")
+        issues, ignored = [], 0
+        for i in raw:
+            if i.get("ignored"):
+                ignored += 1
+                continue
+            issues.append({"issue_id": i.get("issue_id"), "domain": i.get("domain") or "",
+                           "severity": (i.get("severity") or "warning").lower(),
+                           "label": repair_label(i), "fixable": bool(i.get("is_fixable")),
+                           "created": i.get("created"), "breaks_in_ha_version": i.get("breaks_in_ha_version")})
+        issues.sort(key=lambda x: x.get("created") or "", reverse=True)     # newest first
+        issues.sort(key=lambda x: x["severity"] != "error")                 # then errors first (stable)
+        errors = [i for i in issues if i["severity"] == "error"]
+        warns = [i for i in issues if i["severity"] != "error"]
+        prev = s.get("repairs") or {}
+        first = not prev.get("at")
+        s["repairs"] = {"at": now, "count": len(issues), "errors": len(errors), "warnings": len(warns),
+                        "ignored": ignored, "issues": issues[:12], "error_ids": [i["issue_id"] for i in errors],
+                        "error": None}
+        save(s)                                               # before notify(): notify re-loads and saves
+        if first:
+            log(f"repairs: baseline {len(errors)} errors, {len(warns)} warnings (not notified)")
+        else:
+            new = new_repair_errors(prev.get("error_ids"), issues)
+            for i in new[:5]:
+                notify("repairs", "HA: repair needed", f"{i['label']} — Settings > System > Repairs.",
+                       key=f"repair:{i['issue_id']}")
+            if len(new) > 5:
+                notify("repairs", f"HA: {len(new)} new repair issues",
+                       "; ".join(i["label"] for i in new[:3]) + " …", key="repairs:many")
+            log(f"repairs: issues={len(issues)} errors={len(errors)} warnings={len(warns)} ignored={ignored} new={len(new)}")
+    except Exception as e:
+        log(f"repairs failed: {e!r}")
+
 def addons_health(s):
     """Supervised add-ons: an add-on that errors, or stops after running, is reported once."""
     try:
@@ -1565,6 +1889,7 @@ def sweep():
         key = "integration_down:" + ";".join(f"{d}@{health[d].get('down_since', '')}" for d in domains)
         notify("integration_down", f"HA: {', '.join(domains)} down", summarize(diagnose(domains)), key=key)
     log(f"sweep: failing={failing_domains} quiet={s['last_ignored']} alerted={sorted(set(due.values()))}")
+    repairs_health()
     write_status()
 
 # ---------- dashboard status, heartbeat, backup health ----------
@@ -1641,6 +1966,7 @@ def write_status():
                "failing": s.get("last_failing") or [], "ignored_failing": s.get("last_ignored") or [],
                "watched": s.get("last_watched") or [], "jobs": s.get("last_jobs") or [],
                "shadow": shadow, "network": s.get("network") or {},
+               "repairs": s.get("repairs") or {},
                "last_event": last_event, "recent_log": recent,
                "strip": strip, "strip_summary": strip_summary,
                "heartbeat_at": hb_at, "heartbeat_age_seconds": hb_age,
@@ -1658,6 +1984,11 @@ def write_status():
             log(f"status write failed: {e!r}")
 
 def status():
+    write_status()
+
+def repairs():
+    """Manual run: refresh the repair picture now, then rewrite the dashboard status."""
+    repairs_health()
     write_status()
 
 def incident(last_beat, gap):
@@ -1784,13 +2115,14 @@ if __name__ == "__main__":
             log(f"CONFIG ERROR: {p}")
     if cmd == "probe":
         log(f"probe config: ai_entity={AI_ENTITY} notify={NOTIFY} core_update={CORE_UPDATE} window={WINDOW} stuck_min={STUCK_MIN} ha_url={HA_URL}")
-        for name, f in (("supervisor /core/info", lambda: sup("/core/info")["data"]["version"]), ("ha /config", version)):
+        for name, f in (("supervisor /core/info", lambda: sup("/core/info")["data"]["version"]), ("ha /config", version),
+                        ("repairs/list_issues", lambda: len(ws_cmd("repairs/list_issues").get("issues") or []))):
             try: log(f"probe {name}: ok {f()}")
             except Exception as e: log(f"probe {name}: FAIL {e!r}")
         sys.exit()
-    if cmd not in ("preflight", "check", "sweep", "diagnose", "dryrun", "status", "heartbeat", "backup_health", "network"):
+    if cmd not in ("preflight", "check", "sweep", "diagnose", "dryrun", "status", "heartbeat", "backup_health", "network", "repairs"):
         sys.exit(f"usage: {sys.argv[0]} preflight|check|sweep|diagnose <domain..>|dryrun <version>"
-                 f"|status|heartbeat|backup_health|network|selftest")
+                 f"|status|heartbeat|backup_health|network|repairs|selftest")
     fg = "--fg" in sys.argv
     if not fg:                                    # detach: shell_command times out at 60s and waits for pipe EOF
         if os.fork():

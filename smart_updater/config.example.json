@@ -9,6 +9,8 @@
   "soak_hours": 168,
   "stuck_min": 30,
   "stall_min": 15,
+  "hold_notice_hours": 72,
+  "down_hours": {},
   "ignore": [],
   "ha_url": "http://localhost:8123",
   "www_dir": "/config/www",

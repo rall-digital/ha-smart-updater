@@ -18,14 +18,17 @@ library only) and one Home Assistant package. No custom integration, no add-on.
   says so on the dashboard — but it does not jump the queue: every release gets the same soak, risk check and
   midnight window. If it breaks again, it rolls back again.
 - **It stays quiet.** Only things a person must act on are pushed: a rollback, a failed rollback, a newly broken
-  integration that had been healthy, a stale backup, or a freeze and recovery. Holds, successful updates and
-  known-broken integrations go to the dashboard only — and without the dashboard sensor installed, a hold is
-  pushed once per version instead. Messages are plain text — no Markdown, no AI scratchpad.
+  integration that had been healthy, a new repair issue at `error` severity, a stale backup, or a freeze and
+  recovery. Holds, successful updates and known-broken integrations go to the dashboard only — and without the
+  dashboard sensor installed, a hold is pushed once per version instead. A hold that lasts longer than
+  `hold_notice_hours` (72 hours by default) is pushed once either way, so a release cannot stay hidden forever.
+  Messages are plain text — no Markdown, no AI scratchpad.
 - **Every minute**, a heartbeat records liveness in `.heartbeat`. A gap longer than `stall_min` (15 minutes) is
   reported once, on recovery, and a snapshot of what Supervisor knows is saved to `/config/claude/incidents/`.
 - **Every 30 minutes**, an integration that breaks after being healthy for 6 hours or more gets one plain-text alert.
   Integrations that were already broken at install time are the baseline and never alert; `ignore` silences any
-  domain you never want to hear about.
+  domain you never want to hear about. The same sweep reads Home Assistant's own Repairs issues, shows them on the
+  dashboard, and pushes a new `error`-severity one once.
 
 ## How it works, in plain English
 
@@ -35,7 +38,8 @@ rules plus a phone line to an AI. The AI is Home Assistant's own `ai_task` entit
 town square where strangers report "this update broke my lights."
 
 **What happens all day.** Every minute, Subutai writes a heartbeat. Every 30 minutes it checks every integration and
-add-on, and runs the silent device test. Every hour it asks Home Assistant whether a newer Core version exists.
+add-on, reads Home Assistant's repair issues, and runs the silent device test. Every hour it asks Home Assistant
+whether a newer Core version exists.
 
 **The update ritual, and where the AI fits.**
 
@@ -54,8 +58,10 @@ add-on, and runs the silent device test. Every hour it asks Home Assistant wheth
 5. **The second stage: check it against this house.** The first pass also names suspected breaking changes
    (`CONCERN: <integration, config key or entity prefix> | <why>`). Subutai then searches its own configuration files,
    the entity registry and the installed integrations for each one, and a second AI pass judges only with that
-   evidence: a concern this house does not use is not risk. File contents never leave the house — the AI sees counts
-   and file names, not your configuration.
+   evidence: a concern this house does not use is not risk. The second pass is also given the same GitHub issue text
+   as the first, so an issue filed against a different integration (for example `alexa_devices` when this house uses
+   the HACS `alexa_media`) is not counted as risk, and a concern in `ignore` is marked as already broken. File
+   contents never leave the house — the AI sees counts and file names, not your configuration.
 5. **The decision.** Fixed code, not the AI: still soaking → wait; risk high → hold; otherwise install, but only
    between `window[0]` and `window[1]` (00:00–02:00 by default).
 6. **The install.** It asks the Supervisor for exactly the version it assessed, with a backup first.
@@ -161,6 +167,8 @@ not diagnosed until they recover and break again.
 | `soak_hours` | `168` | wait this long after a release is published before installing it. `0` disables the soak. |
 | `stuck_min` | `30` | an integration failing this long is eligible to alert (it also must have been healthy first) |
 | `stall_min` | `15` | a heartbeat gap this long is a freeze and is reported on recovery |
+| `hold_notice_hours` | `72` | a soaked release held this long is pushed once; `0` disables the notice |
+| `down_hours` | `{}` | per-domain minimum time down before a failure alerts, on top of `stuck_min`, for example `{"smartthinq_sensors": 24}` |
 | `ignore` | `[]` | domains that must never alert, for example `["wyoming", "influxdb"]` |
 | `watch` | `[]` | domains always shown on the dashboard with their state, healthy or not, for example `["lutron_caseta", "hue"]` |
 | `jobs` | `{}` | the house's jobs, each a name and the integrations behind it: `{"Lights": ["lutron_caseta", "hue"], "Laundry": ["smartthinq_sensors"]}`. A job is "working" only if all of its integrations are. Takes precedence over `watch` on the dashboard. |
@@ -189,13 +197,14 @@ recognise.
 | The release is still inside its `soak_hours` | Wait, and keep the badge hidden. The AI reassesses it daily through the soak. |
 | The release fixes the problem you rolled back from | Treated like any other release: soak, then risk, then the window. `FIXED: yes` is informational (shown on the dashboard) and counts only if the AI cites a GitHub issue the script itself found, closed after your problem started. |
 | The release is blocked (by a failed install, a rollback, or `blocked_versions`) | Never installed. A newer release is assessed normally. |
-| `RISK: high` | Hold and hide the badge. The reason is on the dashboard; nothing is pushed. Reassessed daily. |
+| `RISK: high` | Hold and hide the badge. The reason is on the dashboard; reassessed daily. After `hold_notice_hours` (72 h) the hold is pushed once, so a release cannot stay hidden indefinitely. |
 | Anything else, AI failure included | Install inside the window; outside it, hide the badge and wait. The health check is the safety net either way. |
 | The install is refused twice, or Core comes back on the old version | Block the release and tell you once. It is not retried. |
 | After a start, an integration fails that did not fail before the update | Wait ten minutes and look again. Still failing: block the release, push "rolling back", roll back to the version from before the update, and diagnose afterwards (the heartbeat retries the diagnosis if the restart interrupts it). |
 | The rollback fails | Retry once; then tell you the exact command to run (`ha core update --version <old>`). |
 | After a start, everything that worked still works | Record the version as good. Dashboard only; no push. |
 | An integration breaks after being healthy for 6 hours or more | One alert, once per down-streak, unless the domain is in `ignore`. A recovery resets it, so a relapse can alert again. |
+| Home Assistant has repair issues | Read every 30 minutes over the local websocket. The dashboard shows the list; a new `error`-severity issue is pushed once per issue. Warnings stay on the dashboard; ignored issues are counted, not listed. The updater never dismisses or fixes a repair. |
 | Anything was already failing when the updater first ran | That is the baseline. It is shown on the dashboard and never pushed. |
 
 **Badges and skipping.** Home Assistant shows a badge for every pending update. The updater hides it by skipping the
@@ -227,6 +236,8 @@ Only things that need a person, in plain text, at most once per 24 hours for the
 - `HA: was unresponsive` — a freeze longer than `stall_min`, reported on recovery with the duration.
 - `HA: backup needs attention` — the newest backup is over 36 hours old or does not contain the HA config.
 - `HA: smart updater <command> failing` — the script itself failed three times in a row.
+- `HA: repair needed` — a new `error`-severity repair issue appeared; the message names it.
+- `HA: <version> is being held` — the release has been held for `hold_notice_hours` (72 h by default); it is hidden from HA's Updates page until it clears.
 
 Everything else — holds, soak countdowns, successful updates, the known-broken baseline — is dashboard-only and in
 `/config/smart_updater/log.txt`. State lives in `state.json` beside it.
@@ -234,7 +245,8 @@ Everything else — holds, soak countdowns, successful updates, the known-broken
 ## Dashboard
 
 `status`, `heartbeat` and `backup_health` write `/config/www/smart_updater_status.json`. The dashboard is optional. A
-ready-made Lovelace dashboard is in [dashboard/system_dashboard.yaml](dashboard/system_dashboard.yaml); it needs one
+ready-made Lovelace dashboard is in [dashboard/system_dashboard.yaml](dashboard/system_dashboard.yaml); it has a
+Repairs card (counts, the first five issues, a link to Home Assistant's own Repairs page) and needs one
 `command_line` sensor:
 
 ```yaml
@@ -352,6 +364,9 @@ count. Run it for a month before trusting device-level alerts; the false-positiv
   covers `localhost`. The script verifies certificates and has no option to skip that, so a self-signed certificate or
   a name mismatch makes every call to Home Assistant fail: nothing is checked, rolled back or notified, and `log.txt`
   shows certificate errors. `probe` shows it as `probe ha /config: FAIL ... CERTIFICATE_VERIFY_FAILED`.
+- **Repairs need the websocket.** They are read over Home Assistant's own websocket on `ha_url` with the same
+  long-lived token. If the token is revoked or the websocket cannot be reached, the dashboard says "Could not read
+  repairs" and everything else keeps working; a repair is never dismissed or fixed automatically.
 - GitHub's search API is used without a token: 10 searches a minute. A busy sweep can approach that; when the
   limit is hit, the diagnosis falls back to the raw log lines and nothing else changes.
 - The status file is written to `www_dir` (`/config/www` by default), which Home Assistant serves without
