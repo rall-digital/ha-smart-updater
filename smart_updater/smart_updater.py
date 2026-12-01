@@ -26,6 +26,7 @@ DEFAULTS = {"ai_entity": "ai_task.openai_ai_task",            # any ai_task enti
             "soak_hours": 168,                                 # wait this long after a release before installing it (0 = off)
             "stuck_min": 30,                                   # sweep: an integration failing this long is eligible to alert
             "stall_min": 15,                                   # heartbeat: a gap this long is a stall worth reporting
+            "down_hours": {},                                  # sweep: per-domain minimum down time before alerting, e.g. {"smartthinq_sensors": 24}
             "ignore": [],                                      # domains that are known-broken and must never alert
             "watch": [],                                       # domains always shown on the dashboard, healthy or not
             "jobs": {},                                        # the house's jobs: {"Lights": ["lutron_caseta", "hue"]}
@@ -88,11 +89,16 @@ def load_config(path):
     if not (isinstance(www, str) and www):
         problems.append(f"config.json: bad www_dir {c['www_dir']!r}; using {DEFAULTS['www_dir']}")
         www = DEFAULTS["www_dir"]
+    down_hours = c["down_hours"]
+    if not (isinstance(down_hours, dict) and all(isinstance(k, str) and isinstance(v, (int, float))
+                                                and v >= 0 for k, v in down_hours.items())):
+        problems.append(f"config.json: down_hours must map a domain to hours, got {down_hours!r}; ignored")
+        down_hours = {}
     return (c["ai_entity"], notify, c["core_update"], window, soak, stuck, stall, ha_url,
-            tuple(blocked), tuple(ignored), tuple(watch), dict(jobs), www, problems)
+            tuple(blocked), tuple(ignored), tuple(watch), dict(jobs), dict(down_hours), www, problems)
 
 (AI_ENTITY, NOTIFY, CORE_UPDATE, WINDOW, SOAK_HOURS, STUCK_MIN, STALL_MIN, HA_URL, BLOCKED_VERSIONS,
- IGNORE, WATCH, JOBS, WWW_DIR, CONFIG_PROBLEMS) = load_config(os.path.join(DIR, "config.json"))
+ IGNORE, WATCH, JOBS, DOWN_HOURS, WWW_DIR, CONFIG_PROBLEMS) = load_config(os.path.join(DIR, "config.json"))
 FAILING = ("setup_error", "setup_retry", "migration_error")
 STALE_MIN = 120          # a pre-update snapshot older than this means check() never ran for that install
 SETTLE_MIN = 15          # pre younger than this at check() time: the install hasn't been applied yet
@@ -365,11 +371,11 @@ def selftest_config():
         return load_config(p)
     *vals, probs = load_config(os.path.join(d, "missing.json"))
     assert vals == ["ai_task.openai_ai_task", None, "update.home_assistant_core_update", (3, 5), 168, 30, 15,
-                    "http://localhost:8123", (), (), (), {}, "/config/www"], vals
+                    "http://localhost:8123", (), (), (), {}, {}, "/config/www"], vals
     assert len(probs) == 1 and "notify" in probs[0]                                  # missing NOTIFY is loud
     *vals, probs = cfg('{"notify": "notify.mobile_app_x", "ai_entity": "ai_task.y", "window": [1, 2], "stuck_min": 5}')
     assert vals == ["ai_task.y", "notify/mobile_app_x", "update.home_assistant_core_update", (1, 2), 168, 5, 15,
-                    "http://localhost:8123", (), (), (), {}, "/config/www"] and probs == []
+                    "http://localhost:8123", (), (), (), {}, {}, "/config/www"] and probs == []
     assert cfg('{"notify": "notify.a", "blocked_versions": ["2026.1.1"]}')[8] == ("2026.1.1",)
     *vals, probs = cfg('{"notify": "notify.a", "blocked_versions": "2026.1.1"}')
     assert vals[8] == () and any("blocked_versions" in p for p in probs)
@@ -529,7 +535,7 @@ def selftest_v2():
     import tempfile
     g = globals()
     keys = ("STATE", "LOG", "NOTIFY", "service", "version", "entries", "ha", "sup", "diagnose",
-            "write_status", "SOAK_HOURS", "IGNORE", "WATCH", "JOBS", "WWW_DIR", "STUCK_MIN")
+            "write_status", "SOAK_HOURS", "IGNORE", "WATCH", "JOBS", "DOWN_HOURS", "WWW_DIR", "STUCK_MIN")
     saved = {k: g[k] for k in keys}
     d = tempfile.mkdtemp()
     calls = []
@@ -1545,7 +1551,8 @@ def sweep():
             continue                              # mid-update check() owns it; known-broken; already told
         if not ok or (parse_dt(down) - parse_dt(ok)).total_seconds() < 6 * 3600:
             continue                              # no healthy history = baseline, stays quiet
-        if (ts - parse_dt(down)).total_seconds() < STUCK_MIN * 60:
+        need = max(STUCK_MIN * 60, DOWN_HOURS.get(d, 0) * 3600)
+        if (ts - parse_dt(down)).total_seconds() < need:
             continue
         due[k] = d
     for k in due:
