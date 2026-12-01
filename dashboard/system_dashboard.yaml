@@ -82,4 +82,8 @@ views:
               {% else %}**{{ r.errors }}** error{{ 's' if r.errors != 1 }}, **{{ r.warnings }}** warning{{ 's' if r.warnings != 1 }}{% if r.ignored %} · {{ r.ignored }} ignored{% endif %} · [Open Repairs](/config/repairs)
               {% for i in r.issues[:5] %}- **{{ i.label }}** — {{ i.domain }}{% if i.fixable %} (fixable){% endif %}
               {% endfor %}{% if r.count > 5 %}*and {{ r.count - 5 }} more.*
-              {% endif %}{% endif %}
+              {% endif %}{% endif %}{% if r.get('kept') %}
+              **Kept (in use):** {% for k in r.kept[:3] %}{{ k.name }}{% if k.link %} ([link]({{ k.link }})){% endif %}{% if not loop.last %} · {% endif %}{% endfor %}
+              {% endif %}{% set a = r.get('auto') or {} %}{% if a.get('at') %}
+              *Last automatic cleanup {{ a.at[11:16] }}: {{ a.dismissed or 0 }} dismissed, {{ a.removed or 0 }} removed, {{ a.kept or 0 }} kept.*
+              {% endif %}

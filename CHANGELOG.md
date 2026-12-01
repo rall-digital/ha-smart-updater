@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.7.0
+
+- **Repairs are handled, not just reported.** Every 30-minute sweep now dismisses stale "service not found" repairs
+  when the named service is registered again, and handles dead Marketplace repositories: unused ones are backed up to
+  `/config/smart_updater/removed/` and uninstalled (with their Lovelace resource); used ones are kept, their warning is
+  silenced, and the reason/replacement link is pushed once; critical, blacklisted and security removals are never
+  touched and are pushed once.
+- New config: `repairs_auto` (default on), `repairs_settle_min` (15 minutes), `marketplace_remove` (default on).
+- `repairs --dry-run` logs the plan without changing anything.
+- The dashboard Repairs card shows what was auto-handled and which dead repositories are kept because they are in use.
+
 ## 2.6.2
 
 - **Fix:** concern tokens are matched against this house case- and hyphen-insensitively. The AI sometimes names an

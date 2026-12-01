@@ -38,8 +38,8 @@ rules plus a phone line to an AI. The AI is Home Assistant's own `ai_task` entit
 town square where strangers report "this update broke my lights."
 
 **What happens all day.** Every minute, Subutai writes a heartbeat. Every 30 minutes it checks every integration and
-add-on, reads Home Assistant's repair issues, and runs the silent device test. Every hour it asks Home Assistant
-whether a newer Core version exists.
+add-on, reads and acts on Home Assistant's repair issues (see below), and runs the silent device test. Every hour it
+asks Home Assistant whether a newer Core version exists.
 
 **The update ritual, and where the AI fits.**
 
@@ -168,6 +168,9 @@ not diagnosed until they recover and break again.
 | `stuck_min` | `30` | an integration failing this long is eligible to alert (it also must have been healthy first) |
 | `stall_min` | `15` | a heartbeat gap this long is a freeze and is reported on recovery |
 | `hold_notice_hours` | `72` | a soaked release held this long is pushed once; `0` disables the notice |
+| `repairs_auto` | `true` | dismiss stale service repairs and handle dead Marketplace repositories |
+| `repairs_settle_min` | `15` | leave repairs younger than this alone (startup safety) |
+| `marketplace_remove` | `true` | uninstall an UNUSED dead Marketplace repo; `false` silences it instead |
 | `down_hours` | `{}` | per-domain minimum time down before a failure alerts, on top of `stuck_min`, for example `{"smartthinq_sensors": 24}` |
 | `ignore` | `[]` | domains that must never alert, for example `["wyoming", "influxdb"]` |
 | `watch` | `[]` | domains always shown on the dashboard with their state, healthy or not, for example `["lutron_caseta", "hue"]` |
@@ -236,11 +239,33 @@ Only things that need a person, in plain text, at most once per 24 hours for the
 - `HA: was unresponsive` — a freeze longer than `stall_min`, reported on recovery with the duration.
 - `HA: backup needs attention` — the newest backup is over 36 hours old or does not contain the HA config.
 - `HA: smart updater <command> failing` — the script itself failed three times in a row.
+- `HA: removed dead repo <name>` — an unused Marketplace repository was uninstalled; the message has the backup path.
+- `HA: dead repo kept: <name>` — it is in use, so the code was kept and the warning silenced; reason and link included.
+- `HA: repo removed for security: <name>` — the catalog flagged it; Subutai did not remove or silence it.
 - `HA: repair needed` — a new `error`-severity repair issue appeared; the message names it.
 - `HA: <version> is being held` — the release has been held for `hold_notice_hours` (72 h by default); it is hidden from HA's Updates page until it clears.
 
 Everything else — holds, soak countdowns, successful updates, the known-broken baseline — is dashboard-only and in
 `/config/smart_updater/log.txt`. State lives in `state.json` beside it.
+
+## Repairs and dead Marketplace repositories
+
+Subutai reads Home Assistant's Repairs on every 30-minute sweep and acts on two safe classes:
+
+- **Stale "service not found" repairs.** If the service named in an automation or script repair is registered again,
+  the repair is ignored (dismissed). A service that is still missing is left alone and reported as before.
+- **Dead Marketplace repositories.** The Marketplace is Home Assistant's built-in successor to HACS. When the catalog
+  removes a repository you have installed:
+  - **unused** → the installed copy is backed up to `/config/smart_updater/removed/`, then uninstalled; for a plugin,
+    its Lovelace resource is removed too;
+  - **in use** → the code stays; the repository is added to the Marketplace ignore list so the 6-hour check stops
+    re-creating the repair, and you get one message with the reason and any replacement link;
+  - a removal the catalog marks critical or blacklisted, or whose reason mentions security, is **never** auto-removed
+    or silenced: one message, repair left for you.
+
+It never dismisses reauthentication, config or unknown repairs. `repairs_auto: false` turns the whole thing off;
+`marketplace_remove: false` keeps unused dead repositories and only silences them. `repairs --dry-run` logs the plan
+without changing anything.
 
 ## Dashboard
 
@@ -380,6 +405,9 @@ count. Run it for a month before trusting device-level alerts; the false-positiv
   repairs" and everything else keeps working; a repair is never dismissed or fixed automatically.
 - GitHub's search API is used without a token: 10 searches a minute. A busy sweep can approach that; when the
   limit is hit, the diagnosis falls back to the raw log lines and nothing else changes.
+- **Marketplace cleanup is destructive but backed up.** An unused dead repository is copied to
+  `/config/smart_updater/removed/` before it is uninstalled. `marketplace/repository/ignore` is permanent (there is no
+  inverse websocket command); reversing it means editing `.storage/marketplace.common` with Home Assistant stopped.
 - The status file is written to `www_dir` (`/config/www` by default), which Home Assistant serves without
   authentication at `/local/smart_updater_status.json`. It contains versions, integration names and the last 12
   log lines — no secrets. Change `www_dir` if you do not want it served.

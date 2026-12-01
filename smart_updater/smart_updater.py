@@ -4,7 +4,7 @@
   preflight  core update pending: AI reads release notes + GitHub issues; soak, hold, install now, or wait for the window
   check      on HA start: diff failing integrations vs pre-update snapshot; new failure -> roll back + block + AI diagnosis
   sweep      every 30 min: a NEW integration failure that had been healthy -> one plain-text alert
-  repairs    read Home Assistant's repair issues; dashboard picture + one push per new error
+  repairs    read HA repair issues; dismiss stale ones and handle dead Marketplace repos; dashboard picture
   heartbeat  every minute: liveness file; a gap over stall_min is reported once, with an incident snapshot
   backup_health  daily: newest Supervisor backup under 36h old and containing the HA config
   status     rewrite /config/www/smart_updater_status.json for the dashboard
@@ -28,6 +28,9 @@ DEFAULTS = {"ai_entity": "ai_task.openai_ai_task",            # any ai_task enti
             "stuck_min": 30,                                   # sweep: an integration failing this long is eligible to alert
             "stall_min": 15,                                   # heartbeat: a gap this long is a stall worth reporting
             "hold_notice_hours": 72,                           # preflight: push once when a soaked release has been held this long (0 = off)
+            "repairs_auto": True,                              # sweep: dismiss stale repairs and handle dead Marketplace repositories
+            "repairs_settle_min": 15,                          # sweep: never touch a repair younger than this (startup safety)
+            "marketplace_remove": True,                        # sweep: uninstall an UNUSED dead Marketplace repo (backup first)
             "down_hours": {},                                  # sweep: per-domain minimum down time before alerting, e.g. {"smartthinq_sensors": 24}
             "ignore": [],                                      # domains that are known-broken and must never alert
             "watch": [],                                       # domains always shown on the dashboard, healthy or not
@@ -102,11 +105,27 @@ def load_config(path):
     except (TypeError, ValueError, AssertionError):
         problems.append(f"config.json: bad hold_notice_hours {c['hold_notice_hours']!r}; using {DEFAULTS['hold_notice_hours']}")
         hold_notice = DEFAULTS["hold_notice_hours"]
+    repairs_auto = c["repairs_auto"]
+    if not isinstance(repairs_auto, bool):
+        problems.append(f"config.json: repairs_auto must be true or false, got {repairs_auto!r}; using {DEFAULTS['repairs_auto']}")
+        repairs_auto = DEFAULTS["repairs_auto"]
+    try:
+        repairs_settle = int(c["repairs_settle_min"])
+        assert repairs_settle >= 0
+    except (TypeError, ValueError, AssertionError):
+        problems.append(f"config.json: bad repairs_settle_min {c['repairs_settle_min']!r}; using {DEFAULTS['repairs_settle_min']}")
+        repairs_settle = DEFAULTS["repairs_settle_min"]
+    marketplace_remove = c["marketplace_remove"]
+    if not isinstance(marketplace_remove, bool):
+        problems.append(f"config.json: marketplace_remove must be true or false, got {marketplace_remove!r}; using {DEFAULTS['marketplace_remove']}")
+        marketplace_remove = DEFAULTS["marketplace_remove"]
     return (c["ai_entity"], notify, c["core_update"], window, soak, stuck, stall, ha_url,
-            tuple(blocked), tuple(ignored), tuple(watch), dict(jobs), dict(down_hours), www, hold_notice, problems)
+            tuple(blocked), tuple(ignored), tuple(watch), dict(jobs), dict(down_hours), www, hold_notice,
+            repairs_auto, repairs_settle, marketplace_remove, problems)
 
 (AI_ENTITY, NOTIFY, CORE_UPDATE, WINDOW, SOAK_HOURS, STUCK_MIN, STALL_MIN, HA_URL, BLOCKED_VERSIONS,
- IGNORE, WATCH, JOBS, DOWN_HOURS, WWW_DIR, HOLD_NOTICE_HOURS, CONFIG_PROBLEMS) = load_config(os.path.join(DIR, "config.json"))
+ IGNORE, WATCH, JOBS, DOWN_HOURS, WWW_DIR, HOLD_NOTICE_HOURS, REPAIRS_AUTO, REPAIRS_SETTLE_MIN,
+ MARKETPLACE_REMOVE, CONFIG_PROBLEMS) = load_config(os.path.join(DIR, "config.json"))
 FAILING = ("setup_error", "setup_retry", "migration_error")
 STALE_MIN = 120          # a pre-update snapshot older than this means check() never ran for that install
 SETTLE_MIN = 15          # pre younger than this at check() time: the install hasn't been applied yet
@@ -229,6 +248,93 @@ def new_repair_errors(prev_ids, issues):
     prev = set(prev_ids)
     return [i for i in issues
             if i.get("severity") == "error" and not i.get("ignored") and i.get("issue_id") not in prev]
+
+SECURITY_REMOVAL = re.compile(r"security|malicious|compromis|steal|token|backdoor|exploit|unsafe", re.I)
+
+def service_exists(services, domain_service):
+    """True when the named service is registered; services is {domain: {service, ...}} or a set of full names."""
+    if isinstance(services, set):
+        return domain_service in services
+    domain, _, svc = (domain_service or "").partition(".")
+    return bool(domain and svc and svc in (services.get(domain) or ()))
+
+def repair_old_enough(created, minutes):
+    """A repair younger than the settle window may be a startup transient: leave it alone."""
+    try:
+        when = parse_dt(created)
+        now = datetime.datetime.now(when.tzinfo) if when.tzinfo else datetime.datetime.now()
+        return (now - when).total_seconds() >= minutes * 60
+    except (TypeError, ValueError):
+        return False
+
+def looks_like_security_removal(removed):
+    """Critical/blacklisted removals and security wording are never auto-handled."""
+    removed = removed or {}
+    if str(removed.get("removal_type") or "").lower() in ("critical", "blacklist"):
+        return True
+    return bool(SECURITY_REMOVAL.search(str(removed.get("reason") or "")))
+
+def dashboard_paths(base="/config"):
+    """Dashboard YAML and UI dashboard storage, excluding the resource loader (a resource is not usage)."""
+    paths = []
+    try:
+        paths += [os.path.join(base, f) for f in sorted(os.listdir(base)) if f.endswith((".yaml", ".yml"))]
+    except OSError:
+        pass
+    try:
+        paths += [os.path.join(base, ".storage", f) for f in sorted(os.listdir(os.path.join(base, ".storage")))
+                  if f.startswith("lovelace") and f != "lovelace_resources"]
+    except OSError:
+        pass
+    return [p for p in dict.fromkeys(paths) if os.path.isfile(p)]
+
+def repo_usage(info, domains, base="/config"):
+    """(in_use, evidence): is this installed Marketplace repository actually used here?
+    Integration: a config entry, a top-level YAML key, or a service call. Plugin: a dashboard reference."""
+    info = info or {}
+    category, domain = info.get("category"), info.get("domain") or ""
+    if category == "integration" and domain:
+        if domains is None:
+            return True, "config entries unavailable"
+        if domain in domains:
+            return True, "config entry"
+        top = re.compile(rf"(?m)^\s*{re.escape(domain)}\s*:")
+        call = re.compile(rf"\b{re.escape(domain)}\.[A-Za-z_]")
+        for p in config_paths(base):
+            try:
+                text = open(p, encoding="utf-8", errors="replace").read()
+            except OSError:
+                continue
+            if top.search(text):
+                return True, f"{os.path.basename(p)}: {domain}:"
+            if call.search(text):
+                return True, f"{os.path.basename(p)}: {domain}.<service>"
+        return False, ""
+    if category == "plugin":
+        needles = {x for x in (info.get("file_name"), info.get("full_name"),
+                               os.path.basename(info.get("local_path") or "")) if x}
+        if not needles:
+            return True, "plugin name unknown"
+        for p in dashboard_paths(base):
+            try:
+                text = open(p, encoding="utf-8", errors="replace").read()
+            except OSError:
+                continue
+            hit = next((n for n in needles if n in text), None)
+            if hit:
+                return True, f"{os.path.basename(p)}: {hit}"
+        return False, ""
+    return True, f"category {category or 'unknown'} is not auto-checked"
+
+def marketplace_action(info, removed, in_use, allow_remove=True):
+    """security | dismiss | uninstall | keep, per the policy matrix."""
+    if looks_like_security_removal(removed):
+        return "security"
+    if not (info or {}).get("installed"):
+        return "dismiss"
+    if in_use:
+        return "keep"
+    return "uninstall" if allow_remove else "keep"
 
 def decide(ai, hour, soak_left=0):
     """install | wait | hold. Soak first; a high risk always holds, even for a release that fixes our old problem;
@@ -388,11 +494,42 @@ def selftest():
     finally:
         ws_a.close()
         ws_b.close()
+    # v2.7: repairs auto-handling decisions
+    assert service_exists({"input_boolean": {"turn_off", "turn_on"}}, "input_boolean.turn_off")
+    assert not service_exists({"input_boolean": {"turn_on"}}, "input_boolean.turn_off")
+    assert service_exists({"input_boolean.turn_off"}, "input_boolean.turn_off")
+    assert repair_old_enough((datetime.datetime.now() - datetime.timedelta(hours=2)).isoformat(), 15)
+    assert not repair_old_enough((datetime.datetime.now() - datetime.timedelta(minutes=5)).isoformat(), 15)
+    assert looks_like_security_removal({"removal_type": "blacklist"})
+    assert looks_like_security_removal({"reason": "Known to steal auth tokens"})
+    assert not looks_like_security_removal({"removal_type": "replaced", "reason": "Abandoned, fork at X"})
+    rb = tempfile.mkdtemp()
+    os.makedirs(os.path.join(rb, ".storage"))
+    os.makedirs(os.path.join(rb, "www", "community", "simple-clock-card"))
+    open(os.path.join(rb, "configuration.yaml"), "w").write("spotcast:\n  sp_dc: x\n")
+    open(os.path.join(rb, "automations.yaml"), "w").write("- service: spotcast.start\n")
+    open(os.path.join(rb, "system_dashboard.yaml"), "w").write("cards: []\n")
+    open(os.path.join(rb, ".storage", "lovelace_resources"), "w").write("simple-clock-card")
+    assert repo_usage({"category": "integration", "domain": "spotcast"}, set(), rb) == \
+        (True, "configuration.yaml: spotcast:")
+    assert repo_usage({"category": "integration", "domain": "other"}, {"other"}, rb)[0] is True
+    assert repo_usage({"category": "integration", "domain": "other"}, set(), rb)[0] is False
+    plugin = {"category": "plugin", "file_name": "simple-clock-card.js",
+              "local_path": os.path.join(rb, "www", "community", "simple-clock-card")}
+    assert repo_usage(plugin, set(), rb)[0] is False            # the resource loader alone is not usage
+    open(os.path.join(rb, "system_dashboard.yaml"), "w").write("custom:simple-clock-card\n")
+    assert repo_usage(plugin, set(), rb)[0] is True
+    assert marketplace_action({"installed": True}, {}, True) == "keep"
+    assert marketplace_action({"installed": True}, {}, False) == "uninstall"
+    assert marketplace_action({"installed": True}, {}, False, allow_remove=False) == "keep"
+    assert marketplace_action({"installed": False}, {}, False) == "dismiss"
+    assert marketplace_action({"installed": True}, {"removal_type": "blacklist", "reason": "x"}, False) == "security"
     selftest_network()
     selftest_deep()
     selftest_config()
     selftest_flows()
     selftest_v2()
+    selftest_repairs()
     print("selftest ok")
 
 def selftest_network():
@@ -466,17 +603,26 @@ def selftest_config():
         return load_config(p)
     *vals, probs = load_config(os.path.join(d, "missing.json"))
     assert vals == ["ai_task.openai_ai_task", None, "update.home_assistant_core_update", (3, 5), 168, 30, 15,
-                    "http://localhost:8123", (), (), (), {}, {}, "/config/www", 72], vals
+                    "http://localhost:8123", (), (), (), {}, {}, "/config/www", 72, True, 15, True], vals
     assert len(probs) == 1 and "notify" in probs[0]                                  # missing NOTIFY is loud
     *vals, probs = cfg('{"notify": "notify.mobile_app_x", "ai_entity": "ai_task.y", "window": [1, 2], "stuck_min": 5}')
     assert vals == ["ai_task.y", "notify/mobile_app_x", "update.home_assistant_core_update", (1, 2), 168, 5, 15,
-                    "http://localhost:8123", (), (), (), {}, {}, "/config/www", 72] and probs == []
-    assert cfg('{"notify": "notify.a", "down_hours": {"smartthinq_sensors": 24}}')[-4] == {"smartthinq_sensors": 24}
+                    "http://localhost:8123", (), (), (), {}, {}, "/config/www", 72, True, 15, True] and probs == []
+    assert cfg('{"notify": "notify.a", "down_hours": {"smartthinq_sensors": 24}}')[12] == {"smartthinq_sensors": 24}
     *vals, probs = cfg('{"notify": "notify.a", "down_hours": {"smartthinq_sensors": "y"}}')
-    assert vals[-3] == {} and any("down_hours" in p for p in probs)
-    assert cfg('{"notify": "notify.a", "hold_notice_hours": 0}')[-2] == 0
+    assert vals[12] == {} and any("down_hours" in p for p in probs)
+    assert cfg('{"notify": "notify.a", "hold_notice_hours": 0}')[14] == 0
     *vals, probs = cfg('{"notify": "notify.a", "hold_notice_hours": "soon"}')
-    assert vals[-1] == 72 and any("hold_notice_hours" in p for p in probs)
+    assert vals[14] == 72 and any("hold_notice_hours" in p for p in probs)
+    assert cfg('{"notify": "notify.a", "repairs_auto": false}')[15] is False
+    assert cfg('{"notify": "notify.a", "repairs_settle_min": 0}')[16] == 0
+    assert cfg('{"notify": "notify.a", "marketplace_remove": false}')[17] is False
+    *vals, probs = cfg('{"notify": "notify.a", "repairs_auto": "yes"}')
+    assert vals[15] is True and any("repairs_auto" in p for p in probs)
+    *vals, probs = cfg('{"notify": "notify.a", "repairs_settle_min": -1}')
+    assert vals[16] == 15 and any("repairs_settle_min" in p for p in probs)
+    *vals, probs = cfg('{"notify": "notify.a", "marketplace_remove": "no"}')
+    assert vals[17] is True and any("marketplace_remove" in p for p in probs)
     assert cfg('{"notify": "notify.a", "blocked_versions": ["2026.1.1"]}')[8] == ("2026.1.1",)
     *vals, probs = cfg('{"notify": "notify.a", "blocked_versions": "2026.1.1"}')
     assert vals[8] == () and any("blocked_versions" in p for p in probs)
@@ -776,6 +922,126 @@ def selftest_v2():
             assert key in js, (key, js)
     finally:
         datetime.datetime = real_dt
+        g.update(saved)
+
+def selftest_repairs():
+    """Stale service repairs and dead Marketplace repos against a fake websocket/filesystem."""
+    import tempfile
+    g = globals()
+    keys = ("STATE", "LOG", "ws_cmd", "ha", "notify", "entries", "REPAIRS_AUTO", "REPAIRS_SETTLE_MIN",
+            "MARKETPLACE_REMOVE", "BACKUP_DIR", "REPO_ROOTS", "repo_usage")
+    saved = {k: g[k] for k in keys}
+    real_usage = g["repo_usage"]
+    d = tempfile.mkdtemp()
+    base = os.path.join(d, "config")
+    for sub in (("www", "community", "simple-clock-card"), ("custom_components", "spotcast"),
+                ("custom_components", "bad")):
+        os.makedirs(os.path.join(base, *sub))
+    os.makedirs(os.path.join(base, ".storage"))
+    open(os.path.join(base, "configuration.yaml"), "w").write("spotcast:\n  sp_dc: x\n")
+    open(os.path.join(base, "automations.yaml"), "w").write("- service: spotcast.start\n")
+    old = (datetime.datetime.now() - datetime.timedelta(hours=2)).isoformat()
+    calls, notes, issues = [], [], []
+    infos = {
+        "341931266": {"id": "341931266", "full_name": "fufar/simple-clock-card", "category": "plugin",
+                      "installed": True, "file_name": "simple-clock-card.js",
+                      "local_path": os.path.join(base, "www", "community", "simple-clock-card")},
+        "183212377": {"id": "183212377", "full_name": "fondberg/spotcast", "category": "integration",
+                      "domain": "spotcast", "installed": True, "file_name": "",
+                      "local_path": os.path.join(base, "custom_components", "spotcast")},
+        "1": {"id": "1", "full_name": "bad/repo", "category": "integration", "domain": "bad",
+              "installed": True, "file_name": "", "local_path": os.path.join(base, "custom_components", "bad")},
+    }
+
+    def fws(cmd, payload=None, timeout=15):
+        calls.append((cmd, dict(payload or {})))
+        if cmd == "repairs/list_issues":
+            return {"issues": [dict(i) for i in issues]}
+        if cmd == "repairs/ignore_issue":
+            issues[:] = [i for i in issues
+                         if not (i["domain"] == payload["domain"] and i["issue_id"] == payload["issue_id"])]
+            return {}
+        if cmd == "marketplace/repositories/removed":
+            return [
+                {"repository": "fufar/simple-clock-card", "removal_type": "remove",
+                 "reason": "Repository is archived", "link": "https://github.com/hacs/default/pull/12249"},
+                {"repository": "fondberg/spotcast", "removal_type": "replaced",
+                 "reason": "Abandoned, maintained fork at Mincka/spotcast",
+                 "link": "https://github.com/Mincka/spotcast"},
+                {"repository": "bad/repo", "removal_type": "blacklist",
+                 "reason": "Security issues, known to steal auth tokens", "link": "https://example.invalid"},
+            ]
+        if cmd == "marketplace/repository/info":
+            return infos.get(payload.get("repository_id"), {})
+        if cmd == "lovelace/resources/list":
+            return [{"id": "r1", "url": "/local/community/simple-clock-card/simple-clock-card.js",
+                     "type": "module"}]
+        return {}
+
+    def fha(path, *a, **kw):
+        if path == "/services":
+            return [{"domain": "input_boolean", "services": {"turn_off": {}, "turn_on": {}}}]
+        if path == "/config/config_entries/entry":
+            return []
+        return {}
+
+    g.update(STATE=os.path.join(d, "state.json"), LOG=os.path.join(d, "log.txt"), ws_cmd=fws, ha=fha,
+             notify=lambda kind, title, message, key=None, urgent=False: notes.append((kind, title, key)),
+             entries=lambda: [], REPAIRS_AUTO=True, REPAIRS_SETTLE_MIN=15, MARKETPLACE_REMOVE=True,
+             BACKUP_DIR=os.path.join(d, "removed"),
+             repo_usage=lambda info, domains: real_usage(info, domains, base),
+             REPO_ROOTS=(os.path.join(base, "www", "community") + "/",
+                         os.path.join(base, "custom_components") + "/"))
+    try:
+        issues[:] = [
+            {"issue_id": "automation.x_service_not_found_input_boolean.turn_off", "domain": "automation",
+             "severity": "error", "translation_key": "service_not_found", "ignored": False,
+             "is_fixable": True, "created": old,
+             "translation_placeholders": {"service": "input_boolean.turn_off", "name": "X - Clear"}},
+            {"issue_id": "removed_341931266", "domain": "marketplace", "severity": "warning",
+             "translation_key": "removed", "ignored": False, "is_fixable": False, "created": old,
+             "translation_placeholders": {"name": "fufar/simple-clock-card", "repository_id": "341931266"}},
+        ]
+        acts = handle_repairs(issues)
+        assert sorted(a["action"] for a in acts) == ["dismissed", "removed"], acts
+        assert any(c[0] == "marketplace/repository/uninstall" and c[1].get("repository") == "341931266"
+                   for c in calls), calls
+        assert any(c[0] == "lovelace/resources/delete" and c[1].get("resource_id") == "r1" for c in calls), calls
+        backups = os.listdir(os.path.join(d, "removed"))
+        assert len(backups) == 1 and os.path.exists(os.path.join(d, "removed", backups[0], "manifest.json"))
+        assert any(k == "marketplace:removed:341931266" for _, _, k in notes), notes
+        # in-use integration: keep and silence, never uninstall
+        calls.clear(); notes.clear()
+        issues[:] = [{"issue_id": "removed_183212377", "domain": "marketplace", "severity": "warning",
+                      "translation_key": "removed", "ignored": False, "is_fixable": False, "created": old,
+                      "translation_placeholders": {"name": "fondberg/spotcast", "repository_id": "183212377"}}]
+        acts = handle_repairs(issues)
+        assert [a["action"] for a in acts] == ["kept"], acts
+        assert any(c[0] == "marketplace/repository/ignore" and c[1].get("repository") == "183212377"
+                   for c in calls), calls
+        assert not any(c[0] == "marketplace/repository/uninstall" for c in calls), calls
+        assert any(k == "marketplace:kept:183212377" for _, _, k in notes), notes
+        # a genuinely missing service is left alone
+        calls.clear()
+        issues[:] = [{"issue_id": "automation.y_service_not_found_nope.missing", "domain": "automation",
+                      "severity": "error", "translation_key": "service_not_found", "ignored": False,
+                      "is_fixable": True, "created": old,
+                      "translation_placeholders": {"service": "nope.missing", "name": "Y"}}]
+        assert handle_repairs(issues) == []
+        assert not any(c[0] == "repairs/ignore_issue" for c in calls), calls
+        # security removal: nothing mutated, one notice only
+        calls.clear(); notes.clear()
+        issues[:] = [{"issue_id": "removed_1", "domain": "marketplace", "severity": "warning",
+                      "translation_key": "removed", "ignored": False, "is_fixable": False, "created": old,
+                      "translation_placeholders": {"name": "bad/repo", "repository_id": "1"}}]
+        acts = handle_repairs(issues)
+        assert [a["action"] for a in acts] == ["security"], acts
+        assert not any(c[0] in ("marketplace/repository/uninstall", "marketplace/repository/ignore")
+                       for c in calls), calls
+        assert len(notes) == 1, notes
+        handle_repairs(issues)
+        assert len(notes) == 1, notes
+    finally:
         g.update(saved)
 
 # ---------- side effects ----------
@@ -1684,8 +1950,240 @@ no markdown headings."""
         f"deep={'yes' if deep else 'no'}")
     write_status()
 
-def repairs_health():
-    """Home Assistant's own repair issues over the local websocket: dashboard picture + one push per new error.
+# ---------- repairs Subutai can resolve itself: stale service issues, dead Marketplace repos ----------
+BACKUP_DIR = os.path.join(DIR, "removed")
+REPO_ROOTS = ("/config/www/community/", "/config/custom_components/")
+MARKETPLACE_RETRY_HOURS = 6
+
+def services_map():
+    data = ha("/services") or []
+    return {d.get("domain"): set((d.get("services") or {}).keys()) for d in data if isinstance(d, dict)}
+
+def marketplace_repo_info(repository_id):
+    try:
+        return ws_cmd("marketplace/repository/info", {"repository_id": str(repository_id)}, timeout=60) or {}
+    except Exception as e:
+        log(f"marketplace: info failed for {repository_id} ({e!r})")
+        return {}
+
+def marketplace_removed_map():
+    try:
+        return {i.get("repository"): i for i in (ws_cmd("marketplace/repositories/removed", timeout=30) or [])
+                if isinstance(i, dict) and i.get("repository")}
+    except Exception as e:
+        log(f"marketplace: removed list unavailable ({e!r})")
+        return {}
+
+def repo_backup(info):
+    """Copy the installed repository somewhere safe before uninstalling it. Raises when it cannot."""
+    path = (info or {}).get("local_path") or ""
+    if not any(path.startswith(root) for root in REPO_ROOTS):
+        raise RuntimeError(f"refusing to uninstall {path!r}: outside the allowed roots")
+    if not os.path.isdir(path):
+        raise RuntimeError(f"no installed directory at {path!r}")
+    name = str((info or {}).get("full_name") or (info or {}).get("id") or "repo").replace("/", "__")
+    dest = os.path.join(BACKUP_DIR, f"{name}-{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}")
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    shutil.copytree(path, dest)
+    return dest
+
+def prune_backups(keep=10):
+    try:
+        dirs = sorted(d for d in os.listdir(BACKUP_DIR) if os.path.isdir(os.path.join(BACKUP_DIR, d)))
+    except OSError:
+        return
+    for d in dirs[:-keep]:
+        shutil.rmtree(os.path.join(BACKUP_DIR, d), ignore_errors=True)
+
+def write_manifest(dest, info, removed, resources):
+    with open(os.path.join(dest, "manifest.json"), "w") as f:
+        json.dump({"at": datetime.datetime.now().isoformat(timespec="seconds"), "info": info,
+                   "removed": removed, "resources": resources}, f, indent=1)
+
+def plugin_resources(info):
+    """Lovelace resources whose URL points at this plugin (a resource is a loader, not usage)."""
+    try:
+        items = ws_cmd("lovelace/resources/list") or []
+    except Exception as e:
+        log(f"marketplace: could not list Lovelace resources ({e!r})")
+        return []
+    needles = {x for x in ((info or {}).get("file_name"), os.path.basename((info or {}).get("local_path") or "")) if x}
+    return [i for i in items if any(n in (i.get("url") or "") for n in needles)]
+
+def delete_resources(resources):
+    for i in resources:
+        try:
+            ws_cmd("lovelace/resources/delete", {"resource_id": i.get("id")})
+            log(f"marketplace: removed Lovelace resource {i.get('url')}")
+        except Exception as e:
+            if "unable to find" in str(e).lower() or "not found" in str(e).lower():
+                log(f"marketplace: Lovelace resource {i.get('id')} already gone")   # uninstall removed it
+            else:
+                log(f"marketplace: could not remove Lovelace resource {i.get('id')} ({e!r})")
+
+def dismiss_repair(issue, detail, dry_run=False):
+    domain, issue_id = issue.get("domain"), issue.get("issue_id")
+    if not domain or not issue_id:
+        return None
+    action = {"at": datetime.datetime.now().isoformat(timespec="seconds"), "action": "dismissed",
+              "name": repair_label(issue), "issue_id": issue_id, "detail": detail}
+    if dry_run:
+        log(f"DRYRUN repairs: would dismiss {domain}/{issue_id} ({detail})")
+        return action
+    try:
+        ws_cmd("repairs/ignore_issue", {"domain": domain, "issue_id": issue_id, "ignore": True})
+    except Exception as e:
+        if "not found" in str(e).lower() or "unknown_issue" in str(e).lower():
+            log(f"repairs auto: {issue_id} already gone ({detail})")     # the fix removed it: success
+            return action
+        log(f"repairs auto: could not dismiss {issue_id} ({e!r})")
+        return None
+    log(f"repairs auto: dismissed {domain}/{issue_id} ({detail})")
+    return action
+
+def record_marketplace_attempt(full_name, now):
+    try:
+        s = load()
+        attempts = s.setdefault("marketplace", {}).setdefault("attempts", {})
+        attempts[full_name] = now
+        s["marketplace"]["attempts"] = dict(sorted(attempts.items(), key=lambda kv: kv[1])[-50:])
+        save(s)
+    except Exception:
+        pass
+
+def handle_marketplace_repair(issue, removed_map, domains, dry_run=False):
+    ph = issue.get("translation_placeholders") or {}
+    name, rid = str(ph.get("name") or ""), str(ph.get("repository_id") or "")
+    if not rid:
+        return None
+    now = datetime.datetime.now().isoformat(timespec="seconds")
+    try:
+        state = load()
+    except Exception:
+        state = {}
+    attempts = (state.get("marketplace") or {}).get("attempts") or {}
+    last = attempts.get(name)
+    if last:
+        try:
+            since = (datetime.datetime.now() - parse_dt(last).replace(tzinfo=None)).total_seconds() / 3600
+        except (TypeError, ValueError):
+            since = None
+        if since is not None and since < MARKETPLACE_RETRY_HOURS:
+            log(f"marketplace: {name} skipped (last attempt {last})")
+            return None
+    info = marketplace_repo_info(rid)
+    if not info:
+        log(f"marketplace: no info for {name or rid}; leaving the repair")
+        return None
+    removed = removed_map.get(name) or {}
+    in_use, evidence = repo_usage(info, domains)
+    decision = marketplace_action(info, removed, in_use, MARKETPLACE_REMOVE)
+    action = {"at": now, "name": name or str(rid), "issue_id": issue.get("issue_id"),
+              "detail": "", "link": removed.get("link") or ""}
+    if decision == "security":
+        action.update(action="security", detail=str(removed.get("reason") or "security removal"))
+        already = name in ((state.get("marketplace") or {}).get("security_notified") or [])
+        if not already:
+            if dry_run:
+                log(f"DRYRUN marketplace: would push the security notice for {name}")
+            else:
+                try:
+                    state.setdefault("marketplace", {}).setdefault("security_notified", [])
+                    state["marketplace"]["security_notified"] = (state["marketplace"]["security_notified"] + [name])[-20:]
+                    save(state)
+                    notify("marketplace", f"HA: repo removed for security: {name}",
+                           f"The Marketplace removed {name}: {removed.get('reason') or 'security reasons'}. "
+                           f"Subutai left it installed and did not silence it. Check {removed.get('link') or 'the Marketplace'}.",
+                           key=f"marketplace:security:{rid}")
+                except Exception as e:
+                    log(f"marketplace: security notice failed ({e!r})")
+        log(f"marketplace: left {name} (security removal: {removed.get('reason') or 'no reason'})")
+        return action if (dry_run or not already) else None
+    if decision == "dismiss":
+        return dismiss_repair(issue, "repository is not installed", dry_run)
+    if decision == "keep":
+        why = evidence if in_use else "removal disabled in config"
+        action.update(action="kept", detail=f"{removed.get('reason') or 'removed from the catalog'}; {why}")
+        if dry_run:
+            log(f"DRYRUN marketplace: would keep {name} ({why}) and silence the warning")
+            return action
+        try:
+            ws_cmd("marketplace/repository/ignore", {"repository": rid})
+        except Exception as e:
+            log(f"marketplace: could not ignore {name} ({e!r})")
+            record_marketplace_attempt(name, now)
+            return None
+        if not dismiss_repair(issue, f"kept: {action['detail']}"):
+            return None
+        notify("marketplace", f"HA: dead repo kept: {name}",
+               f"Keeping {name} because it is in use ({why}). The catalog says: {removed.get('reason') or 'removed'}. "
+               f"{removed.get('link') or ''} The warning is now silenced.",
+               key=f"marketplace:kept:{rid}")
+        log(f"marketplace: kept {name} ({why})")
+        return action
+    action.update(action="removed", detail="unused dead repository")
+    if dry_run:
+        log(f"DRYRUN marketplace: would back up and uninstall {name} (unused)")
+        return action
+    try:
+        dest = repo_backup(info)
+        resources = plugin_resources(info) if info.get("category") == "plugin" else []
+        write_manifest(dest, info, removed, resources)
+        prune_backups()
+        ws_cmd("marketplace/repository/uninstall", {"repository": rid}, timeout=60)
+        delete_resources(resources)
+    except Exception as e:
+        log(f"marketplace: could not remove {name} ({e!r})")
+        record_marketplace_attempt(name, now)
+        return None
+    if not dismiss_repair(issue, f"uninstalled; backup {dest}"):
+        return None
+    action["detail"] = f"backup {dest}"
+    notify("marketplace", f"HA: removed dead repo {name}",
+           f"{name} was removed from the Marketplace catalog ({removed.get('reason') or 'no reason'}). "
+           f"It was unused here, so it was uninstalled. Backup: {dest}.",
+           key=f"marketplace:removed:{rid}")
+    log(f"marketplace: uninstalled {name} (backup {dest})")
+    return action
+
+def handle_repairs(raw, dry_run=False):
+    """Dismiss stale service repairs and handle dead Marketplace repositories. Returns the actions."""
+    actions = []
+    if not REPAIRS_AUTO:
+        return actions
+    services = None
+    try:
+        services = services_map()
+    except Exception as e:
+        log(f"repairs auto: service list unavailable ({e!r})")
+    for issue in raw:
+        if issue.get("ignored") or (issue.get("translation_key") or "") != "service_not_found":
+            continue
+        svc = ((issue.get("translation_placeholders") or {}).get("service") or "")
+        if services is not None and svc and service_exists(services, svc) \
+                and repair_old_enough(issue.get("created"), REPAIRS_SETTLE_MIN):
+            a = dismiss_repair(issue, f"service {svc} exists now", dry_run)
+            if a:
+                actions.append(a)
+    market = [i for i in raw if not i.get("ignored") and i.get("domain") == "marketplace"
+              and str(i.get("issue_id") or "").startswith("removed_")]
+    if market:
+        removed_map = marketplace_removed_map()
+        domains = None
+        try:
+            domains = {e["domain"] for e in entries()}
+        except Exception as e:
+            log(f"repairs auto: config entries unavailable ({e!r})")
+        for issue in market:
+            a = handle_marketplace_repair(issue, removed_map, domains, dry_run)
+            if a:
+                actions.append(a)
+    if actions:
+        log(f"repairs auto: {len(actions)} action(s) {'planned' if dry_run else 'taken'}")
+    return actions
+
+def repairs_health(dry_run=False):
+    """Read HA's repair issues, dismiss provably stale ones and handle dead Marketplace repositories.
     Never raises: a websocket failure is logged and leaves the previous snapshot in place."""
     try:
         s = load()
@@ -1694,10 +2192,23 @@ def repairs_health():
             res = ws_cmd("repairs/list_issues")
             raw = (res or {}).get("issues") or []
         except Exception as e:
+            if dry_run:
+                return log(f"DRYRUN repairs: unavailable ({e!r})")
             old = s.get("repairs") or {}
             s["repairs"] = {**old, "error": str(e)[:160], "failed_at": now}
             save(s)
             return log(f"repairs: unavailable ({e!r})")
+        actions = handle_repairs(raw, dry_run) if REPAIRS_AUTO else []
+        if dry_run:
+            log(f"DRYRUN repairs: {sum(1 for i in raw if not i.get('ignored'))} open issue(s), "
+                f"{len(actions)} planned action(s)")
+            return
+        if actions:
+            s = load()                                        # the handler may have notified/saved; keep that
+            try:
+                raw = (ws_cmd("repairs/list_issues") or {}).get("issues") or []
+            except Exception as e:
+                log(f"repairs: re-read after handling failed ({e!r})")
         issues, ignored = [], 0
         for i in raw:
             if i.get("ignored"):
@@ -1714,9 +2225,19 @@ def repairs_health():
         slim = [{k: i.get(k) for k in ("issue_id", "domain", "severity", "label", "fixable")} for i in issues]
         prev = s.get("repairs") or {}
         first = not prev.get("at")
+        handled = (prev.get("handled") or [])[-20:]
+        kept = (prev.get("kept") or [])[-10:]
+        auto = dict(prev.get("auto") or {})
+        if actions:
+            handled = (handled + actions)[-20:]
+            kept = (kept + [{"name": a["name"], "reason": a["detail"], "link": a.get("link") or "",
+                             "at": a["at"]} for a in actions if a["action"] == "kept"])[-10:]
+            auto["at"] = now
+            for a in actions:
+                auto[a["action"]] = int(auto.get(a["action"], 0)) + 1
         s["repairs"] = {"at": now, "count": len(issues), "errors": len(errors), "warnings": len(warns),
                         "ignored": ignored, "issues": slim[:12], "error_ids": [i["issue_id"] for i in errors],
-                        "error": None}
+                        "handled": handled, "kept": kept, "auto": auto, "error": None}
         save(s)                                               # before notify(): notify re-loads and saves
         if first:
             log(f"repairs: baseline {len(errors)} errors, {len(warns)} warnings (not notified)")
@@ -1996,10 +2517,12 @@ def write_status():
 def status():
     write_status()
 
-def repairs():
-    """Manual run: refresh the repair picture now, then rewrite the dashboard status."""
-    repairs_health()
-    write_status()
+def repairs(dry_run=False):
+    """Manual run: refresh the repair picture (and act on the safe categories), then rewrite the dashboard status.
+    With --dry-run it only logs what it would do."""
+    repairs_health(dry_run=dry_run)
+    if not dry_run:
+        write_status()
 
 def incident(last_beat, gap):
     """Snapshot what Supervisor knows, before the old boot's logs rotate away."""
@@ -2132,7 +2655,7 @@ if __name__ == "__main__":
         sys.exit()
     if cmd not in ("preflight", "check", "sweep", "diagnose", "dryrun", "status", "heartbeat", "backup_health", "network", "repairs"):
         sys.exit(f"usage: {sys.argv[0]} preflight|check|sweep|diagnose <domain..>|dryrun <version>"
-                 f"|status|heartbeat|backup_health|network|repairs|selftest")
+                 f"|status|heartbeat|backup_health|network|repairs [--dry-run]|selftest")
     fg = "--fg" in sys.argv
     if not fg:                                    # detach: shell_command times out at 60s and waits for pipe EOF
         if os.fork():
@@ -2149,6 +2672,8 @@ if __name__ == "__main__":
                 print(out)
         elif cmd == "dryrun":
             dryrun([a for a in sys.argv[2:] if not a.startswith("--")][0])
+        elif cmd == "repairs":
+            repairs("--dry-run" in sys.argv)
         else:
             globals()[cmd]()
         try:                                        # a success ends the streak
