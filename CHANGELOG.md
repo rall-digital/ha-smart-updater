@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.8.1
+
+- **Fix:** the dead-repository backup wrote its metadata to `manifest.json`, which is also an integration's own
+  manifest — restoring such a backup would leave the integration without a valid manifest (found while migrating
+  Spotcast). The metadata now lives in `_smart_updater_manifest.json`, and a restore removes it from the restored
+  directory.
+
 ## 2.8.0
 
 - **Marketplace updates are handled.** Every day at 03:30: frontend/card updates install immediately (backed up, no

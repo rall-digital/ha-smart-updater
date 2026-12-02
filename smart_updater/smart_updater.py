@@ -1049,7 +1049,7 @@ def selftest_repairs():
                    for c in calls), calls
         assert any(c[0] == "lovelace/resources/delete" and c[1].get("resource_id") == "r1" for c in calls), calls
         backups = os.listdir(os.path.join(d, "removed"))
-        assert len(backups) == 1 and os.path.exists(os.path.join(d, "removed", backups[0], "manifest.json"))
+        assert len(backups) == 1 and os.path.exists(os.path.join(d, "removed", backups[0], "_smart_updater_manifest.json"))
         assert any(k == "marketplace:removed:341931266" for _, _, k in notes), notes
         # in-use integration: keep and silence, never uninstall
         calls.clear(); notes.clear()
@@ -2169,7 +2169,8 @@ def prune_backups(keep=10):
         shutil.rmtree(os.path.join(BACKUP_DIR, d), ignore_errors=True)
 
 def write_manifest(dest, info, removed, resources):
-    with open(os.path.join(dest, "manifest.json"), "w") as f:
+    # Never manifest.json: an integration's own manifest.json is inside the backup and must survive.
+    with open(os.path.join(dest, "_smart_updater_manifest.json"), "w") as f:
         json.dump({"at": datetime.datetime.now().isoformat(timespec="seconds"), "info": info,
                    "removed": removed, "resources": resources}, f, indent=1)
 
@@ -2418,6 +2419,10 @@ def restore_update_backup(local_path, backup):
         raise RuntimeError(f"no backup at {backup!r}")
     shutil.rmtree(local_path, ignore_errors=True)
     shutil.copytree(backup, local_path)
+    try:
+        os.remove(os.path.join(local_path, "_smart_updater_manifest.json"))
+    except OSError:
+        pass
 
 def rollback_updates(batch):
     """Put every integration in the batch back on the version it had. Returns the names it could not restore."""
